@@ -505,4 +505,4 @@ class AutoTapApp(App):
 
 
 if __name__ == "__main__":
-AutoTapApp().run()
+    AutoTapApp().run()
