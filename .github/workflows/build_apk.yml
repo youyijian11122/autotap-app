@@ -19,12 +19,12 @@ jobs:
 
       - name: Install system deps
         run: |
-          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
+          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends \
             git zip unzip openjdk-17-jdk-headless \
-            autoconf libtool pkg-config \
+            autoconf libtool pkg-config patchelf \
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
-            cmake libffi-dev libssl-dev
+            cmake ninja-build libffi-dev libssl-dev gcc-multilib
 
       - name: Install buildozer
         run: |
