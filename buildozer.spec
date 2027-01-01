@@ -9,7 +9,7 @@ source.include_exts = py,png,jpg,jpeg,kv,xml,java
 
 version = 0.1
 
-requirements = python3,kivy,numpy==1.26.5,opencv,pyjnius,android
+requirements = python3,kivy,pyjnius,android
 
 orientation = portrait
 fullscreen = 0
@@ -30,7 +30,6 @@ android.add_resources = res/xml/accessibility_service_config.xml:xml
 
 android.logcat_filters = *:S python:D
 
-# 放在 [app] 段内，不是末尾
 p4a.branch = develop
 
 [buildozer]
