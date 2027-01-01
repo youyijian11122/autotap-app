@@ -9,7 +9,7 @@ source.include_exts = py,png,jpg,jpeg,kv,xml,java
 
 version = 0.1
 
-requirements = python3,kivy,numpy,opencv,pyjnius,android
+requirements = python3,kivy,numpy==2.3.5,opencv,pyjnius,android
 
 orientation = portrait
 fullscreen = 0
@@ -17,9 +17,9 @@ fullscreen = 0
 android.api = 33
 android.minapi = 24
 android.ndk = 25b
+android.ndk_api = 21
 android.archs = arm64-v8a
 
-# 这两行就是新加在 [app] 下面的
 android.accept_sdk_license = True
 android.build_tools_version = 34.0.0
 
@@ -29,6 +29,9 @@ android.add_src = java
 android.add_resources = res/xml/accessibility_service_config.xml:xml
 
 android.logcat_filters = *:S python:D
+
+# 放在 [app] 段内，不是末尾
+p4a.branch = develop
 
 [buildozer]
 log_level = 2
