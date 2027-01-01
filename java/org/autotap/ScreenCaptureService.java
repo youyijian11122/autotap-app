@@ -1,6 +1,3 @@
-<<<<<<< HEAD
-
-=======
 package org.autotap;
 
 import android.app.Notification;
