@@ -24,7 +24,7 @@ jobs:
             git zip unzip openjdk-17-jdk-headless \
             autoconf libtool pkg-config patchelf \
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
-            cmake ninja-build libffi-dev libssl-dev gcc-multilib
+            cmake ninja-build libffi-dev libssl-dev
 
       - name: Install buildozer
         run: |
