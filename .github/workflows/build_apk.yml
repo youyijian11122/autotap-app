@@ -32,14 +32,32 @@ jobs:
           pip install buildozer "cython<3"
 
       - name: First build (prepare SDK/NDK and manifest template)
+        continue-on-error: true
         run: |
-          set +e
-          buildozer android debug
-          set -e
+          buildozer android debug || true
 
-      - name: Clean previous build cache
+      - name: Ensure stable Android build-tools
         run: |
-          rm -rf .buildozer
+          SDK_ROOT="$HOME/.buildozer/android/platform/android-sdk"
+          SDKM=""
+          for p in "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "$SDK_ROOT/tools/bin/sdkmanager"; do
+            if [ -f "$p" ]; then
+              SDKM="$p"
+              break
+            fi
+          done
+
+          if [ -n "$SDKM" ]; then
+            echo "使用 sdkmanager: $SDKM"
+            yes | "$SDKM" --sdk_root="$SDK_ROOT" --licenses || true
+            yes | "$SDKM" --sdk_root="$SDK_ROOT" "build-tools;34.0.0" "platforms;android-33" || true
+          else
+            echo "未找到 sdkmanager，跳过预装"
+          fi
+
+      - name: Patch manifest for AccessibilityService
+        run: |
+          python3 patch_manifest.py
 
       - name: Final build APK
         run: |
