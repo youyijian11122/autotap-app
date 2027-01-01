@@ -26,7 +26,7 @@ android.build_tools_version = 34.0.0
 android.permissions = READ_EXTERNAL_STORAGE,FOREGROUND_SERVICE
 
 android.add_src = java
-android.add_resources = res/xml/accessibility_service_config.xml:xml/accessibility_service_config.xml
+#android.add_resources = res/xml/accessibility_service_config.xml:xml/accessibility_service_config.xml
 
 android.logcat_filters = *:S python:D
 
