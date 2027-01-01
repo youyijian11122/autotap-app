@@ -3,15 +3,18 @@ import json
 import time
 import threading
 
-import cv2
-import numpy as np
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.image import Image as CoreImage
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
+
+# ---------- 常量 ----------
+GRID_W = 240          # 截屏降采样后的宽度（越小越快，越小越不精细）
+DEFAULT_THRESHOLD = 0.78
 
 # ---------- 安卓桥 ----------
 IS_ANDROID = False
@@ -27,7 +30,6 @@ class AndroidBridge:
 
     @staticmethod
     def click(x, y):
-        """通过无障碍服务单击屏幕坐标"""
         if not IS_ANDROID:
             print(f"[desktop] click ({x}, {y})")
             return True
@@ -40,7 +42,6 @@ class AndroidBridge:
 
     @staticmethod
     def _ensure_activity_bind():
-        """只绑定一次截屏授权回调，避免重复点授权时叠加"""
         if AndroidBridge._activity_bound:
             return
         from android import activity
@@ -50,16 +51,14 @@ class AndroidBridge:
                 try:
                     helper = autoclass("org.autotap.ScreenCaptureHelper")
                     helper.onResult(result_code, data)
-                    print("截屏授权结果:", result_code)
                 except Exception as e:
-                    print("截屏授权回调失败:", e)
+                    print("授权回调失败:", e)
 
         activity.bind(on_activity_result=on_result)
         AndroidBridge._activity_bound = True
 
     @staticmethod
     def request_capture():
-        """弹出系统截屏授权"""
         if not IS_ANDROID:
             print("[desktop] request_capture")
             return False
@@ -74,42 +73,149 @@ class AndroidBridge:
             return False
 
     @staticmethod
-    def capture(path):
-        """截当前屏幕保存为 png，成功返回 True"""
+    def capture_gray(path):
         if not IS_ANDROID:
             return False
         try:
             helper = autoclass("org.autotap.ScreenCaptureHelper")
-            return bool(helper.captureToFile(path))
+            return bool(helper.captureGray(path, GRID_W))
         except Exception as e:
-            print("capture 失败:", e)
+            print("capture_gray 失败:", e)
             return False
 
+    @staticmethod
+    def screen_width():
+        if not IS_ANDROID:
+            return 1080
+        try:
+            helper = autoclass("org.autotap.ScreenCaptureHelper")
+            w = int(helper.getScreenWidth())
+            return w if w > 0 else 1080
+        except Exception:
+            return 1080
 
-# ---------- 图片匹配 ----------
-def load_template(path):
+
+# ---------- 模板加载：Kivy CoreImage → 灰度网格 ----------
+def load_template_gray(path, ratio):
+    """
+    现象：读取模板图片，按屏幕到网格的缩放比例降采样，转成灰度字节。
+    ratio = 手机屏幕原始宽 / GRID_W
+    返回 (gray_bytes, tw, th)
+    """
     if not path or not os.path.exists(path):
         raise FileNotFoundError(f"模板不存在：{path}")
-    data = np.fromfile(path, dtype=np.uint8)
-    img = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
-    if img is None:
-        raise ValueError(f"图片无法读取：{path}")
-    return img
+
+    img = CoreImage(path)
+    tex = img.texture
+    w, h = tex.size
+    data = tex.pixels  # RGBA bytes, 通常自下而上
+
+    gtw = max(1, int(round(w / ratio)))
+    gth = max(1, int(round(h / ratio)))
+
+    out = bytearray(gtw * gth)
+
+    for gy in range(gth):
+        # 纹理 y 自下而上，翻转成自上而下，和 Java 截图一致
+        y0 = int((gth - 1 - gy) * h / gth)
+        y1 = max(y0 + 1, int((gth - gy) * h / gth))
+        for gx in range(gtw):
+            x0 = int(gx * w / gtw)
+            x1 = max(x0 + 1, int((gx + 1) * w / gtw))
+            s = 0
+            c = 0
+            for yy in range(y0, y1):
+                row_off = yy * w * 4
+                for xx in range(x0, x1):
+                    idx = row_off + xx * 4
+                    r = data[idx]
+                    g = data[idx + 1]
+                    b = data[idx + 2]
+                    s += (r * 77 + g * 150 + b * 29) >> 8
+                    c += 1
+            out[gy * gtw + gx] = s // c if c else 0
+
+    return bytes(out), gtw, gth
 
 
-def find_template_center(gray, template, threshold):
-    gh, gw = gray.shape[:2]
-    th, tw = template.shape[:2]
-    if th > gh or tw > gw:
+# ---------- 纯 Python 模板匹配 ----------
+def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
+    """
+    现象：在降采样后的灰度屏幕里找小图最像的位置。
+    用平均绝对差（SAD）近似相似度：score = 1 - sad/255。
+    返回 (cx, cy, score)，坐标是屏幕原始像素中心。
+    """
+    if tw > sw or th > sh or tw <= 0 or th <= 0:
         return None
-    res = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
-    _, max_val, _, max_loc = cv2.minMaxLoc(res)
-    if max_val < threshold:
+
+    tpl = list(tpl_bytes)
+    n = tw * th
+    max_allowed = int((1.0 - threshold) * 255.0)
+    if max_allowed < 1:
+        max_allowed = 1
+
+    # 粗搜步长，大屏幕先 2 格一搜
+    step = 2 if (sw > 180 or sh > 320) else 1
+
+    best_sad = 10 ** 9
+    best_x = best_y = 0
+
+    for y in range(0, sh - th + 1, step):
+        row_base = y * sw
+        for x in range(0, sw - tw + 1, step):
+            sad = 0
+            k = 0
+            for ty in range(th):
+                srow = row_base + (y + ty) * sw + x
+                for tx in range(tw):
+                    d = screen_bytes[srow + tx] - tpl[k]
+                    if d < 0:
+                        d = -d
+                    sad += d
+                    if sad > best_sad and sad > max_allowed * n:
+                        break
+                    k += 1
+                if sad > best_sad and sad > max_allowed * n:
+                    break
+            if sad < best_sad:
+                best_sad = sad
+                best_x, best_y = x, y
+
+    if best_sad > max_allowed * n:
         return None
-    return max_loc[0] + tw // 2, max_loc[1] + th // 2, float(max_val)
+
+    # 精细搜索：在粗搜中心附近 ±2 格，步长 1
+    cx0 = best_x
+    cy0 = best_y
+    x_min = max(0, cx0 - step)
+    x_max = min(sw - tw, cx0 + step)
+    y_min = max(0, cy0 - step)
+    y_max = min(sh - th, cy0 + step)
+
+    for y in range(y_min, y_max + 1):
+        row_base = y * sw
+        for x in range(x_min, x_max + 1):
+            sad = 0
+            k = 0
+            for ty in range(th):
+                srow = row_base + (y + ty) * sw + x
+                for tx in range(tw):
+                    d = screen_bytes[srow + tx] - tpl[k]
+                    if d < 0:
+                        d = -d
+                    sad += d
+                    k += 1
+            if sad < best_sad:
+                best_sad = sad
+                best_x, best_y = x, y
+
+    score = 1.0 - (best_sad / (255.0 * n))
+    cx_grid = best_x + tw / 2.0
+    cy_grid = best_y + th / 2.0
+    return cx_grid, cy_grid, score
 
 
-# ---------- 流程执行线程 ----------
+# ---------- 流程线程 ----------
 class Worker(threading.Thread):
     def __init__(self, steps, loops, default_interval, stop_event, status_cb):
         super().__init__(daemon=True)
@@ -124,7 +230,7 @@ class Worker(threading.Thread):
 
     def run(self):
         app = App.get_running_app()
-        shot_path = os.path.join(app.user_data_dir, "screen.png")
+        shot_path = os.path.join(app.user_data_dir, "screen.gray")
 
         round_idx = 0
         try:
@@ -145,7 +251,7 @@ class Worker(threading.Thread):
                         if not step.get("optional", False):
                             self.emit(f"步骤 {i + 1} 失败/超时，中止")
                             return
-                        self.emit(f"步骤 {i + 1} 超时但可选，跳过")
+                        self.emit(f"步骤 {i + 1} 可选跳过")
 
                     interval = step.get("interval")
                     if interval in (None, ""):
@@ -184,32 +290,42 @@ class Worker(threading.Thread):
 
         if t == "image":
             path = step.get("template", "")
-            threshold = float(step.get("threshold", 0.8))
+            threshold = float(step.get("threshold", DEFAULT_THRESHOLD))
             timeout = float(step.get("timeout", 5.0))
             dx, dy = step.get("offset", [0, 0])
 
+            sw_px = AndroidBridge.screen_width()
+            ratio = sw_px / float(GRID_W)
+
             try:
-                tpl = load_template(path)
+                tpl_bytes, tw, th = load_template_gray(path, ratio)
             except Exception as e:
                 self.emit(f"模板错误：{e}")
                 return False
 
             start = time.time()
             while not self.stop_event.is_set():
-                if not AndroidBridge.capture(shot_path):
+                if not AndroidBridge.capture_gray(shot_path):
                     self.emit("截屏失败：请先点“授权截屏”")
                     return False
 
-                data = np.fromfile(shot_path, dtype=np.uint8)
-                gray = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
-                if gray is None:
-                    self.emit("截图读不出来")
+                with open(shot_path, "rb") as f:
+                    screen_bytes = f.read()
+
+                sw = GRID_W
+                sh = len(screen_bytes) // sw
+                if sh <= 0:
+                    self.emit("截图尺寸异常")
                     return False
 
-                found = find_template_center(gray, tpl, threshold)
+                found = match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold)
                 if found:
-                    cx, cy, score = found
-                    tx, ty = cx + int(dx), cy + int(dy)
+                    cx_g, cy_g, score = found
+                    # 网格坐标 → 手机原始像素坐标
+                    cx_px = int(cx_g * ratio)
+                    cy_px = int(cy_g * ratio)
+                    tx = cx_px + int(dx)
+                    ty = cy_px + int(dy)
                     self.emit(f"找到图 score={score:.2f}，点击({tx},{ty})")
                     return AndroidBridge.click(tx, ty)
 
@@ -217,11 +333,11 @@ class Worker(threading.Thread):
                     self.emit("找图超时")
                     return bool(step.get("optional", False))
 
-                self.stop_event.wait(0.15)
+                self.stop_event.wait(0.2)
 
             return False
 
-        self.emit(f"未知步骤类型：{t}")
+        self.emit(f"未知步骤：{t}")
         return False
 
 
@@ -234,36 +350,20 @@ class MainUI(BoxLayout):
         self.stop_event = threading.Event()
         self.worker = None
 
-        # 权限按钮
         row0 = BoxLayout(size_hint_y=None, height=44, spacing=6)
-        row0.add_widget(Button(
-            text="授权截屏",
-            on_release=lambda *a: AndroidBridge.request_capture()
-        ))
-        row0.add_widget(Label(
-            text="并到系统设置→无障碍 开启本应用服务"
-        ))
+        row0.add_widget(Button(text="授权截屏", on_release=lambda *a: AndroidBridge.request_capture()))
+        row0.add_widget(Label(text="并到系统设置→无障碍 开启本应用服务"))
         self.add_widget(row0)
 
-        # 添加找图步骤：模板路径 + 阈值
         row1 = BoxLayout(size_hint_y=None, height=44, spacing=4)
-        self.tpl_input = TextInput(
-            text="/sdcard/Download/target.png",
-            multiline=False,
-            size_hint_x=3
-        )
-        self.threshold_input = TextInput(
-            text="0.8",
-            multiline=False,
-            size_hint_x=1
-        )
+        self.tpl_input = TextInput(text="/sdcard/Download/target.png", multiline=False, size_hint_x=3)
+        self.threshold_input = TextInput(text="0.78", multiline=False, size_hint_x=1)
         row1.add_widget(Label(text="模板:"))
         row1.add_widget(self.tpl_input)
         row1.add_widget(Label(text="阈值:"))
         row1.add_widget(self.threshold_input)
         self.add_widget(row1)
 
-        # 偏移 + 步间隔 + 加找图
         row2 = BoxLayout(size_hint_y=None, height=44, spacing=4)
         self.dx_input = TextInput(text="0", multiline=False)
         self.dy_input = TextInput(text="0", multiline=False)
@@ -277,7 +377,6 @@ class MainUI(BoxLayout):
         row2.add_widget(Button(text="加找图点击", on_release=self.add_image_step))
         self.add_widget(row2)
 
-        # 坐标点击 + 等待
         row3 = BoxLayout(size_hint_y=None, height=44, spacing=4)
         self.x_input = TextInput(text="400", multiline=False)
         self.y_input = TextInput(text="300", multiline=False)
@@ -289,25 +388,15 @@ class MainUI(BoxLayout):
         row3.add_widget(Button(text="加等待1秒", on_release=self.add_wait_step))
         self.add_widget(row3)
 
-        # 步骤显示
         scroll = ScrollView()
-        self.step_label = Label(
-            text="暂无步骤",
-            size_hint_y=None,
-            halign="left",
-            valign="top"
-        )
-        self.step_label.bind(
-            texture_size=lambda inst, val: setattr(inst, "height", val[1])
-        )
+        self.step_label = Label(text="暂无步骤", size_hint_y=None, halign="left", valign="top")
+        self.step_label.bind(texture_size=lambda inst, val: setattr(inst, "height", val[1]))
         scroll.add_widget(self.step_label)
         self.add_widget(scroll)
 
-        # 控制区
         row4 = BoxLayout(size_hint_y=None, height=44, spacing=4)
         self.loop_input = TextInput(text="1", multiline=False, size_hint_x=1)
         self.default_interval_input = TextInput(text="0.2", multiline=False, size_hint_x=1)
-
         row4.add_widget(Label(text="循环(0无限):"))
         row4.add_widget(self.loop_input)
         row4.add_widget(Label(text="默认间隔:"))
@@ -324,9 +413,7 @@ class MainUI(BoxLayout):
         if not self.steps:
             self.step_label.text = "暂无步骤"
             return
-        lines = []
-        for i, s in enumerate(self.steps, 1):
-            lines.append(f"{i}. {json.dumps(s, ensure_ascii=False)}")
+        lines = [f"{i}. {json.dumps(s, ensure_ascii=False)}" for i, s in enumerate(self.steps, 1)]
         self.step_label.text = "\n".join(lines)
 
     def add_image_step(self, *a):
@@ -337,7 +424,7 @@ class MainUI(BoxLayout):
             step = {
                 "type": "image",
                 "template": self.tpl_input.text.strip(),
-                "threshold": float(self.threshold_input.text or 0.8),
+                "threshold": float(self.threshold_input.text or DEFAULT_THRESHOLD),
                 "timeout": 5.0,
                 "offset": [
                     int(float(self.dx_input.text or 0)),
@@ -418,4 +505,4 @@ class AutoTapApp(App):
 
 
 if __name__ == "__main__":
-    AutoTapApp().run()
+AutoTapApp().run()
