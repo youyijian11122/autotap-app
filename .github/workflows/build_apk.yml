@@ -37,9 +37,9 @@ jobs:
           buildozer android debug
           set -e
 
-      - name: Patch manifest for AccessibilityService
+      - name: Clean previous build cache
         run: |
-          python3 patch_manifest.py
+          rm -rf .buildozer
 
       - name: Final build APK
         run: |
