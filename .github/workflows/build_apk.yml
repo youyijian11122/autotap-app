@@ -20,14 +20,14 @@ jobs:
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
+          distribution: "temurin"
+          java-version: "17"
 
       - name: Install system deps
         run: |
           sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
           sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends \
-            git zip unzip openjdk-17-jdk-headless \
+            git zip unzip \
             autoconf libtool pkg-config patchelf \
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
             cmake ninja-build libffi-dev libssl-dev
@@ -37,11 +37,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install buildozer "cython<3"
 
-      - name: Clean previous build cache
-        run: |
-          rm -rf .buildozer
-          
-      - name: First build (prepare SDK/NDK and manifest template)
+      - name: First build
         continue-on-error: true
         run: |
           buildozer android debug || true
@@ -58,24 +54,29 @@ jobs:
           done
 
           if [ -n "$SDKM" ]; then
-            echo "使用 sdkmanager: $SDKM"
             yes | "$SDKM" --sdk_root="$SDK_ROOT" --licenses || true
             yes | "$SDKM" --sdk_root="$SDK_ROOT" "build-tools;34.0.0" "platforms;android-33" || true
-          else
-            echo "未找到 sdkmanager，跳过预装"
           fi
 
-      - name: Patch manifest for AccessibilityService
+      - name: Pre-patch manifest
         run: |
           python3 patch_manifest.py
-          
-      - name: Verify XML resource
-        run: |
-          find .buildozer -name "accessibility_service_config.xml"
 
       - name: Final build APK
         run: |
+          set +e
           buildozer android debug
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "=== retry: patch dist then build again ==="
+            python3 patch_manifest.py
+            find .buildozer -path "*/dists/*/src/main/res/xml/*" -print || true
+            buildozer android debug
+            rc=$?
+            if [ $rc -ne 0 ]; then
+              exit $rc
+            fi
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

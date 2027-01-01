@@ -23,10 +23,10 @@ android.archs = arm64-v8a
 android.accept_sdk_license = True
 android.build_tools_version = 34.0.0
 
-android.permissions = READ_EXTERNAL_STORAGE,FOREGROUND_SERVICE
+android.permissions = READ_EXTERNAL_STORAGE,FOREGROUND_SERVICE,POST_NOTIFICATIONS
 
 android.add_src = java
-#android.add_resources = res/xml/accessibility_service_config.xml:xml/accessibility_service_config.xml
+android.add_resources = res/xml:xml
 
 android.logcat_filters = *:S python:D
 

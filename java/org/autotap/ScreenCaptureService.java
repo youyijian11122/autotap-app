@@ -75,4 +75,3 @@ public class ScreenCaptureService extends Service {
         }
     }
 }
->>>>>>> 79afd41 (Add ScreenCaptureService.java)
