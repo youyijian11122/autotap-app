@@ -9,7 +9,7 @@ source.include_exts = py,png,jpg,jpeg,kv,xml,java
 
 version = 0.1
 
-requirements = python3,kivy,pyjnius,android
+requirements = python3==3.13.9,hostpython3==3.13.9,kivy,pyjnius,android
 
 orientation = portrait
 fullscreen = 0
