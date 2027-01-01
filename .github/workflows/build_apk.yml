@@ -68,6 +68,10 @@ jobs:
       - name: Patch manifest for AccessibilityService
         run: |
           python3 patch_manifest.py
+          
+      - name: Verify XML resource
+        run: |
+          find .buildozer -name "accessibility_service_config.xml"
 
       - name: Final build APK
         run: |
