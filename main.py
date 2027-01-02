@@ -1,13 +1,14 @@
 import os
 import json
 import time
+import shutil
 import threading
 
 from kivy.core.text import LabelBase
 from kivy.resources import resource_find
 
 
-# ---------- 先注册中文字体，再创建界面 ----------
+# ---------- 注册中文字体 ----------
 def register_cn_font():
     names = ("simhei.ttf", "NotoSansSC-Regular.ttf", "DroidSansFallback.ttf")
     candidates = []
@@ -33,11 +34,15 @@ register_cn_font()
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.metrics import dp, sp
+from kivy.core.image import Image as CoreImage
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
+from kivy.uix.popup import Popup
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
+from kivy.uix.spinner import Spinner
+from kivy.uix.filechooser import FileChooserListView
 
 # ---------- 常量 ----------
 GRID_W = 240
@@ -123,13 +128,85 @@ class AndroidBridge:
             return 1080
 
 
-# ---------- 模板读取：Kivy CoreImage -> 灰度网格 ----------
+def get_template_dir():
+    app = App.get_running_app()
+    base = app.user_data_dir if app else os.getcwd()
+    d = os.path.join(base, "templates")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+# ---------- 模板选择弹窗 ----------
+class TemplatePickerPopup(Popup):
+    def __init__(self, on_pick, **kwargs):
+        super().__init__(title="选择模板图片", size_hint=(0.95, 0.9), **kwargs)
+        self.on_pick = on_pick
+        root = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
+
+        self.chooser = FileChooserListView(
+            path=self._default_start_path(),
+            filters=["*.png", "*.jpg", "*.jpeg", "*.bmp"],
+        )
+        root.add_widget(self.chooser)
+
+        btns = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
+        btns.add_widget(Button(text="使用此图", on_release=self.use_selected))
+        btns.add_widget(Button(text="模板库", on_release=self.open_template_lib))
+        btns.add_widget(Button(text="删除模板", on_release=self.delete_selected))
+        btns.add_widget(Button(text="取消", on_release=lambda *a: self.dismiss()))
+        root.add_widget(btns)
+        self.content = root
+
+    def _default_start_path(self):
+        for p in (
+            "/sdcard/Download",
+            "/storage/emulated/0/Download",
+            "/sdcard/Pictures",
+            get_template_dir(),
+        ):
+            if os.path.isdir(p):
+                return p
+        return get_template_dir()
+
+    def open_template_lib(self, *a):
+        self.chooser.path = get_template_dir()
+
+    def use_selected(self, *a):
+        sel = self.chooser.selection
+        if not sel:
+            return
+        src = sel[0]
+        if not os.path.isfile(src):
+            return
+        try:
+            lib = get_template_dir()
+            dst = os.path.join(lib, os.path.basename(src))
+            if os.path.abspath(src) != os.path.abspath(dst):
+                shutil.copyfile(src, dst)
+            self.on_pick(dst)
+            self.dismiss()
+        except Exception as e:
+            print("导入模板失败:", e)
+
+    def delete_selected(self, *a):
+        sel = self.chooser.selection
+        if not sel:
+            return
+        p = os.path.abspath(sel[0])
+        lib = os.path.abspath(get_template_dir())
+        if p.startswith(lib + os.sep) and os.path.isfile(p):
+            try:
+                os.remove(p)
+                self.chooser.path = lib
+            except Exception as e:
+                print("删除失败:", e)
+
+
+# ---------- 模板读取 ----------
 def load_template_gray(path, ratio):
     if not path or not os.path.exists(path):
         raise FileNotFoundError(f"模板不存在：{path}")
 
-    img = CoreImage(path) if False else None  # placeholder, 下面真正导入
-    from kivy.core.image import Image as CoreImage
     img = CoreImage(path)
     tex = img.texture
     w, h = tex.size
@@ -137,7 +214,6 @@ def load_template_gray(path, ratio):
 
     gtw = max(1, int(round(w / ratio)))
     gth = max(1, int(round(h / ratio)))
-
     out = bytearray(gtw * gth)
 
     for gy in range(gth):
@@ -162,17 +238,14 @@ def load_template_gray(path, ratio):
     return bytes(out), gtw, gth
 
 
-# ---------- 纯 Python 模板匹配 ----------
+# ---------- 模板匹配 ----------
 def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
     if tw > sw or th > sh or tw <= 0 or th <= 0:
         return None
 
     tpl = list(tpl_bytes)
     n = tw * th
-    max_allowed = int((1.0 - threshold) * 255.0)
-    if max_allowed < 1:
-        max_allowed = 1
-
+    max_allowed = max(1, int((1.0 - threshold) * 255.0))
     step = 2 if (sw > 180 or sh > 320) else 1
 
     best_sad = 10 ** 9
@@ -203,8 +276,7 @@ def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
     if best_sad > max_allowed * n:
         return None
 
-    cx0 = best_x
-    cy0 = best_y
+    cx0, cy0 = best_x, best_y
     x_min = max(0, cx0 - step)
     x_max = min(sw - tw, cx0 + step)
     y_min = max(0, cy0 - step)
@@ -228,9 +300,7 @@ def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
                 best_x, best_y = x, y
 
     score = 1.0 - (best_sad / (255.0 * n))
-    cx_grid = best_x + tw / 2.0
-    cy_grid = best_y + th / 2.0
-    return cx_grid, cy_grid, score
+    return best_x + tw / 2.0, best_y + th / 2.0, score
 
 
 # ---------- 流程线程 ----------
@@ -258,30 +328,9 @@ class Worker(threading.Thread):
                     break
                 self.emit(f"第 {round_idx} 轮")
 
-                for i, step in enumerate(self.steps):
-                    if self.stop_event.is_set():
-                        break
-
-                    self.emit(f"步骤 {i + 1}/{len(self.steps)}: {step.get('type')}")
-                    ok = self.exec_step(step, shot_path)
-
-                    if not ok:
-                        if not step.get("optional", False):
-                            self.emit(f"步骤 {i + 1} 失败/超时，中止")
-                            return
-                        self.emit(f"步骤 {i + 1} 可选跳过")
-
-                    interval = step.get("interval")
-                    if interval in (None, ""):
-                        interval = self.default_interval
-                    try:
-                        interval = float(interval)
-                    except Exception:
-                        interval = self.default_interval
-
-                    if interval > 0:
-                        if self.stop_event.wait(interval):
-                            break
+                ok = self.exec_steps(self.steps, shot_path, "主流程")
+                if not ok and not self.stop_event.is_set():
+                    self.emit("主流程中止")
 
                 self.stop_event.wait(0.05)
 
@@ -290,21 +339,65 @@ class Worker(threading.Thread):
         finally:
             self.emit("已停止")
 
-    def exec_step(self, step, shot_path):
+    def wait_interval(self, step):
+        interval = step.get("interval")
+        if interval in (None, ""):
+            interval = self.default_interval
+        try:
+            interval = float(interval)
+        except Exception:
+            interval = self.default_interval
+        if interval > 0:
+            return not self.stop_event.wait(interval)
+        return True
+
+    def exec_steps(self, steps, shot_path, prefix=""):
+        for i, step in enumerate(steps):
+            if self.stop_event.is_set():
+                return False
+
+            label = f"{prefix}·{i + 1}/{len(steps)}:{step.get('type')}"
+            self.emit(label)
+
+            ok, found = self.exec_step(step, shot_path, prefix)
+
+            if step.get("type") == "image":
+                if found:
+                    sub = step.get("sub_steps") or []
+                    if sub:
+                        self.emit(f"{prefix} 找到图，进入子流程({len(sub)}步)")
+                        sub_ok = self.exec_steps(sub, shot_path, prefix=" 子")
+                        if not sub_ok and not self.stop_event.is_set():
+                            return False
+                else:
+                    # 没识图：不执行子流程
+                    self.emit(f"{prefix} 未找到图，跳过子流程")
+                    if not step.get("optional", True):
+                        return False
+            else:
+                if not ok:
+                    return False
+
+            if not self.wait_interval(step):
+                return False
+
+        return True
+
+    def exec_step(self, step, shot_path, prefix=""):
         t = step.get("type")
 
         if t == "wait":
             end = time.time() + float(step.get("seconds", 1.0))
             while time.time() < end:
                 if self.stop_event.is_set():
-                    return False
+                    return False, False
                 time.sleep(0.05)
-            return True
+            return True, False
 
         if t == "coord":
             x, y = step.get("pos", [0, 0])
-            self.emit(f"点击坐标 ({x},{y})")
-            return AndroidBridge.click(x, y)
+            self.emit(f"{prefix} 点击坐标 ({x},{y})")
+            return AndroidBridge.click(x, y), False
 
         if t == "image":
             path = step.get("template", "")
@@ -318,14 +411,14 @@ class Worker(threading.Thread):
             try:
                 tpl_bytes, tw, th = load_template_gray(path, ratio)
             except Exception as e:
-                self.emit(f"模板错误：{e}")
-                return False
+                self.emit(f"{prefix} 模板错误：{e}")
+                return False, False
 
             start = time.time()
             while not self.stop_event.is_set():
                 if not AndroidBridge.capture_gray(shot_path):
-                    self.emit("截屏失败：请先点“授权截屏”")
-                    return False
+                    self.emit(f"{prefix} 截屏失败：请先点“授权截屏”")
+                    return False, False
 
                 with open(shot_path, "rb") as f:
                     screen_bytes = f.read()
@@ -333,32 +426,31 @@ class Worker(threading.Thread):
                 sw = GRID_W
                 sh = len(screen_bytes) // sw
                 if sh <= 0:
-                    self.emit("截图尺寸异常")
-                    return False
+                    self.emit(f"{prefix} 截图尺寸异常")
+                    return False, False
 
                 found = match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold)
                 if found:
                     cx_g, cy_g, score = found
-                    cx_px = int(cx_g * ratio)
-                    cy_px = int(cy_g * ratio)
-                    tx = cx_px + int(dx)
-                    ty = cy_px + int(dy)
-                    self.emit(f"找到图 score={score:.2f}，点击({tx},{ty})")
-                    return AndroidBridge.click(tx, ty)
+                    tx = int(cx_g * ratio) + int(dx)
+                    ty = int(cy_g * ratio) + int(dy)
+                    self.emit(f"{prefix} 找到图 score={score:.2f}，点击({tx},{ty})")
+                    clicked = AndroidBridge.click(tx, ty)
+                    return clicked, True
 
                 if timeout <= 0 or time.time() - start >= timeout:
-                    self.emit("找图超时")
-                    return bool(step.get("optional", False))
+                    self.emit(f"{prefix} 找图超时")
+                    return False, False
 
                 self.stop_event.wait(0.2)
 
-            return False
+            return False, False
 
-        self.emit(f"未知步骤：{t}")
-        return False
+        self.emit(f"{prefix} 未知步骤：{t}")
+        return False, False
 
 
-# ---------- 主界面 ----------
+# ---------- 界面小工具 ----------
 def mk_label(text, width=dp(44)):
     return Label(
         text=text,
@@ -381,28 +473,40 @@ def mk_input(text, size_hint_x=1):
 
 
 def mk_button(text, on_release=None, width=None):
-    kw = {
-        "text": text,
-        "on_release": on_release,
-        "font_size": sp(13),
-    }
+    kw = {"text": text, "on_release": on_release, "font_size": sp(13)}
     if width is not None:
         kw["size_hint_x"] = None
         kw["width"] = width
     return Button(**kw)
 
 
+def step_brief(step):
+    t = step.get("type")
+    if t == "image":
+        name = os.path.basename(step.get("template", ""))
+        sub_n = len(step.get("sub_steps") or [])
+        return f"找图 {name} (子{sub_n})"
+    if t == "coord":
+        x, y = step.get("pos", [0, 0])
+        return f"点({x},{y})"
+    if t == "wait":
+        return f"等{step.get('seconds', 1.0)}s"
+    return str(t)
+
+
+# ---------- 主界面 ----------
 class MainUI(BoxLayout):
     def __init__(self, **kwargs):
-        super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kwargs)
+        super().__init__(orientation="vertical", padding=dp(6), spacing=dp(5), **kwargs)
 
         self.steps = []
+        self.flow_stack = [("主流程", self.steps)]
         self.stop_event = threading.Event()
         self.worker = None
 
         # 行0：授权截屏
-        row0 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
-        row0.add_widget(mk_button("授权截屏", lambda *a: AndroidBridge.request_capture(), width=dp(90)))
+        row0 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
+        row0.add_widget(mk_button("授权截屏", lambda *a: AndroidBridge.request_capture(), width=dp(86)))
         row0.add_widget(Label(
             text="并到系统设置→无障碍 开启本应用服务",
             font_size=sp(12),
@@ -411,50 +515,62 @@ class MainUI(BoxLayout):
         ))
         self.add_widget(row0)
 
-        # 行1：模板 + 阈值
-        row1 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
-        self.tpl_input = mk_input("/sdcard/Download/target.png", size_hint_x=3)
+        # 行1：模板 + 选图 + 阈值
+        row1 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
+        self.tpl_input = mk_input("/sdcard/Download/target.png", size_hint_x=2)
         self.threshold_input = mk_input("0.78", size_hint_x=1)
-        row1.add_widget(mk_label("模板:", dp(44)))
+        row1.add_widget(mk_label("模板:", dp(38)))
         row1.add_widget(self.tpl_input)
-        row1.add_widget(mk_label("阈值:", dp(44)))
+        row1.add_widget(mk_button("选图", self.open_picker, width=dp(50)))
+        row1.add_widget(mk_label("阈值:", dp(38)))
         row1.add_widget(self.threshold_input)
         self.add_widget(row1)
 
         # 行2：dx/dy/间隔 + 加找图
-        row2 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+        row2 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
         self.dx_input = mk_input("0", size_hint_x=1)
         self.dy_input = mk_input("0", size_hint_x=1)
         self.interval_input = mk_input("", size_hint_x=1)
-        row2.add_widget(mk_label("dx:", dp(32)))
+        row2.add_widget(mk_label("dx:", dp(28)))
         row2.add_widget(self.dx_input)
-        row2.add_widget(mk_label("dy:", dp(32)))
+        row2.add_widget(mk_label("dy:", dp(28)))
         row2.add_widget(self.dy_input)
-        row2.add_widget(mk_label("步隔:", dp(44)))
+        row2.add_widget(mk_label("步隔:", dp(38)))
         row2.add_widget(self.interval_input)
-        row2.add_widget(mk_button("加找图点击", self.add_image_step, width=dp(96)))
+        row2.add_widget(mk_button("加找图点击", self.add_image_step, width=dp(92)))
         self.add_widget(row2)
 
         # 行3：坐标点击 + 等待
-        row3 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+        row3 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
         self.x_input = mk_input("400", size_hint_x=1)
         self.y_input = mk_input("300", size_hint_x=1)
-        row3.add_widget(mk_label("X:", dp(26)))
+        row3.add_widget(mk_label("X:", dp(22)))
         row3.add_widget(self.x_input)
-        row3.add_widget(mk_label("Y:", dp(26)))
+        row3.add_widget(mk_label("Y:", dp(22)))
         row3.add_widget(self.y_input)
-        row3.add_widget(mk_button("加坐标点击", self.add_coord_step, width=dp(90)))
-        row3.add_widget(mk_button("加等待1秒", self.add_wait_step, width=dp(82)))
+        row3.add_widget(mk_button("加坐标点击", self.add_coord_step, width=dp(86)))
+        row3.add_widget(mk_button("加等待1秒", self.add_wait_step, width=dp(80)))
         self.add_widget(row3)
 
-        # 步骤显示
+        # 行3.5：子流程管理
+        row_nav = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
+        self.flow_label = Label(text="当前: 主流程", size_hint_x=None, width=dp(110), font_size=sp(12))
+        self.step_spinner = Spinner(text="选中步骤", values=[], font_size=sp(12))
+        row_nav.add_widget(self.flow_label)
+        row_nav.add_widget(self.step_spinner)
+        row_nav.add_widget(mk_button("进子流程", self.enter_subflow, width=dp(72)))
+        row_nav.add_widget(mk_button("返回主", self.back_to_main, width=dp(56)))
+        row_nav.add_widget(mk_button("删选中", self.delete_selected_step, width=dp(56)))
+        self.add_widget(row_nav)
+
+        # 步骤列表显示
         scroll = ScrollView(size_hint=(1, 1))
         self.step_label = Label(
             text="暂无步骤",
             size_hint_y=None,
             halign="left",
             valign="top",
-            font_size=sp(13),
+            font_size=sp(12),
             padding=(dp(4), dp(4)),
         )
         self.step_label.bind(
@@ -464,28 +580,101 @@ class MainUI(BoxLayout):
         self.add_widget(scroll)
 
         # 底部控制
-        row4 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+        row4 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
         self.loop_input = mk_input("1", size_hint_x=1)
         self.default_interval_input = mk_input("0.2", size_hint_x=1)
-        row4.add_widget(mk_label("循环(0无限):", dp(86)))
+        row4.add_widget(mk_label("循环(0无限):", dp(82)))
         row4.add_widget(self.loop_input)
-        row4.add_widget(mk_label("默认间隔:", dp(66)))
+        row4.add_widget(mk_label("默认间隔:", dp(62)))
         row4.add_widget(self.default_interval_input)
-        row4.add_widget(mk_button("开始", self.start_run, width=dp(56)))
-        row4.add_widget(mk_button("停止", self.stop_run, width=dp(56)))
-        row4.add_widget(mk_button("清空", self.clear_steps, width=dp(56)))
+        row4.add_widget(mk_button("开始", self.start_run, width=dp(52)))
+        row4.add_widget(mk_button("停止", self.stop_run, width=dp(52)))
+        row4.add_widget(mk_button("清空", self.clear_steps, width=dp(52)))
         self.add_widget(row4)
 
-        self.status = Label(text="就绪", size_hint_y=None, height=dp(28), font_size=sp(13))
+        self.status = Label(text="就绪", size_hint_y=None, height=dp(26), font_size=sp(12))
         self.add_widget(self.status)
 
-    def refresh_steps(self):
-        if not self.steps:
-            self.step_label.text = "暂无步骤"
-            return
-        lines = [f"{i}. {json.dumps(s, ensure_ascii=False)}" for i, s in enumerate(self.steps, 1)]
-        self.step_label.text = "\n".join(lines)
+        self.refresh_steps()
 
+    # ---------- 流程栈 ----------
+    def current_list(self):
+        return self.flow_stack[-1][1]
+
+    def current_name(self):
+        return self.flow_stack[-1][0]
+
+    def open_picker(self, *a):
+        TemplatePickerPopup(self.on_template_picked).open()
+
+    def on_template_picked(self, path):
+        self.tpl_input.text = path
+        self.set_status(f"已选模板：{os.path.basename(path)}")
+
+    def build_tree_text(self, steps, indent=0):
+        lines = []
+        pad = "  " * indent
+        for i, s in enumerate(steps, 1):
+            lines.append(f"{pad}{i}. {step_brief(s)}")
+            sub = s.get("sub_steps") or []
+            if sub:
+                lines.extend(self.build_tree_text(sub, indent + 1))
+        return lines
+
+    def refresh_steps(self):
+        cur = self.current_list()
+        self.flow_label.text = f"当前: {self.current_name()}"
+        self.step_spinner.values = [
+            f"{i}. {step_brief(s)}" for i, s in enumerate(cur, 1)
+        ]
+        self.step_spinner.text = "选中步骤" if cur else "空"
+
+        lines = self.build_tree_text(self.steps)
+        self.step_label.text = "\n".join(lines) if lines else "暂无步骤"
+
+    def get_selected_index(self):
+        txt = self.step_spinner.text
+        if not txt or "." not in txt:
+            return None
+        try:
+            return int(txt.split(".", 1)[0]) - 1
+        except Exception:
+            return None
+
+    def enter_subflow(self, *a):
+        idx = self.get_selected_index()
+        cur = self.current_list()
+        if idx is None or idx < 0 or idx >= len(cur):
+            self.set_status("先在下拉框选中一个找图步骤")
+            return
+        step = cur[idx]
+        if step.get("type") != "image":
+            self.set_status("只有找图步骤才能进子流程")
+            return
+        if "sub_steps" not in step or not isinstance(step["sub_steps"], list):
+            step["sub_steps"] = []
+        name = f"子:{os.path.basename(step.get('template', ''))}"
+        self.flow_stack.append((name, step["sub_steps"]))
+        self.refresh_steps()
+        self.set_status(f"进入 {name}")
+
+    def back_to_main(self, *a):
+        if len(self.flow_stack) > 1:
+            self.flow_stack.pop()
+            self.refresh_steps()
+            self.set_status("返回主流程")
+
+    def delete_selected_step(self, *a):
+        idx = self.get_selected_index()
+        cur = self.current_list()
+        if idx is None or idx < 0 or idx >= len(cur):
+            self.set_status("先选中要删的步骤")
+            return
+        del cur[idx]
+        self.refresh_steps()
+        self.set_status("已删除")
+
+    # ---------- 添加步骤（加在当前层） ----------
     def add_image_step(self, *a):
         try:
             interval_text = self.interval_input.text.strip()
@@ -501,14 +690,13 @@ class MainUI(BoxLayout):
                     int(float(self.dy_input.text or 0)),
                 ],
                 "optional": True,
+                "sub_steps": [],
             }
             if interval is not None:
                 step["interval"] = interval
-
             if not step["template"]:
                 raise ValueError("模板路径不能为空")
-
-            self.steps.append(step)
+            self.current_list().append(step)
             self.refresh_steps()
         except Exception as e:
             self.set_status(f"添加失败：{e}")
@@ -519,17 +707,18 @@ class MainUI(BoxLayout):
                 "type": "coord",
                 "pos": [int(float(self.x_input.text)), int(float(self.y_input.text))],
             }
-            self.steps.append(step)
+            self.current_list().append(step)
             self.refresh_steps()
         except Exception as e:
             self.set_status(f"添加失败：{e}")
 
     def add_wait_step(self, *a):
-        self.steps.append({"type": "wait", "seconds": 1.0})
+        self.current_list().append({"type": "wait", "seconds": 1.0})
         self.refresh_steps()
 
     def clear_steps(self, *a):
         self.steps.clear()
+        self.flow_stack = [("主流程", self.steps)]
         self.refresh_steps()
         self.set_status("已清空")
 
