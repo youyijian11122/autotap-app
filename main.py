@@ -25,7 +25,7 @@ def register_cn_font():
             LabelBase.register(name="CNFont", fn_regular=p)
             print("registered font:", p)
             return p
-    print("CN font not found, Chinese may show boxes")
+    print("CN font not found")
     return None
 
 
@@ -34,18 +34,12 @@ register_cn_font()
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.metrics import dp, sp
-from kivy.core.image import Image as CoreImage
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
-from kivy.uix.popup import Popup
-from kivy.uix.scrollview import ScrollView
-from kivy.uix.textinput import TextInput
-from kivy.uix.spinner import Spinner
-from kivy.uix.filechooser import FileChooserListView
 
-GRID_W = 240
-DEFAULT_THRESHOLD = 0.78
+import flow_engine as fe
+from ui_flow import FlowScreen
 
 IS_ANDROID = False
 try:
@@ -55,20 +49,37 @@ except Exception:
     pass
 
 
+# ================= Android Bridge =================
+
 class AndroidBridge:
     _activity_bound = False
     _pick_callback = None
 
     @staticmethod
-    def click(x, y):
+    def tap(x, y, duration_ms=60):
         if not IS_ANDROID:
-            print(f"[desktop] click ({x}, {y})")
+            print(f"[desktop] tap ({x}, {y}) {duration_ms}ms")
             return True
         try:
             svc = autoclass("org.autotap.AutoAccessibilityService")
-            return bool(svc.click(float(x), float(y)))
+            return bool(svc.tap(float(x), float(y), int(duration_ms)))
         except Exception as e:
-            print("click 失败:", e)
+            print("tap 失败:", e)
+            return False
+
+    @staticmethod
+    def swipe(x1, y1, x2, y2, press_ms=100, swipe_ms=400, release_ms=100):
+        if not IS_ANDROID:
+            print(f"[desktop] swipe ({x1},{y1})->({x2},{y2}) p={press_ms} s={swipe_ms} r={release_ms}")
+            return True
+        try:
+            svc = autoclass("org.autotap.AutoAccessibilityService")
+            return bool(svc.swipeAdvanced(
+                float(x1), float(y1), float(x2), float(y2),
+                int(press_ms), int(swipe_ms), int(release_ms)
+            ))
+        except Exception as e:
+            print("swipe 失败:", e)
             return False
 
     @staticmethod
@@ -97,13 +108,27 @@ class AndroidBridge:
             print("[desktop] request_capture")
             return False
         try:
-            AndroidBridge._ensure_activity_bind()
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            helper = autoclass("org.autotap.ScreenCaptureHelper")
-            helper.requestCapture(PythonActivity.mActivity)
+
+            def _do():
+                try:
+                    AndroidBridge._ensure_activity_bind()
+                    helper = autoclass("org.autotap.ScreenCaptureHelper")
+                    helper.requestCapture(PythonActivity.mActivity)
+                except Exception as e:
+                    print("request_capture 失败:", e)
+
+            if IS_ANDROID:
+                try:
+                    from android.runnable import run_on_ui_thread
+                    run_on_ui_thread(_do)()
+                except Exception:
+                    _do()
+            else:
+                _do()
             return True
         except Exception as e:
-            print("request_capture 失败:", e)
+            print("request_capture 外层失败:", e)
             return False
 
     @staticmethod
@@ -112,7 +137,7 @@ class AndroidBridge:
             return False
         try:
             helper = autoclass("org.autotap.ScreenCaptureHelper")
-            return bool(helper.captureGray(path, GRID_W))
+            return bool(helper.captureGray(path, fe.GRID_W))
         except Exception as e:
             print("capture_gray 失败:", e)
             return False
@@ -129,9 +154,9 @@ class AndroidBridge:
             return 1080
 
     @staticmethod
-    def open_all_files_settings():
+    def open_overlay_settings():
         if not IS_ANDROID:
-            print("[desktop] open_all_files_settings")
+            print("[desktop] open_overlay_settings")
             return False
         try:
             PythonActivity = autoclass("org.kivy.android.PythonActivity")
@@ -140,48 +165,180 @@ class AndroidBridge:
             Uri = autoclass("android.net.Uri")
             activity = PythonActivity.mActivity
 
-            intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+            intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
             intent.setData(Uri.parse("package:" + activity.getPackageName()))
             activity.startActivity(intent)
             return True
         except Exception as e:
-            print("打开所有文件权限设置失败:", e)
-            try:
-                PythonActivity = autoclass("org.kivy.android.PythonActivity")
-                Intent = autoclass("android.content.Intent")
-                Settings = autoclass("android.provider.Settings")
-                intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                PythonActivity.mActivity.startActivity(intent)
-                return True
-            except Exception as e2:
-                print("打开所有文件设置页也失败:", e2)
-                return False
+            print("open_overlay_settings 失败:", e)
+            return False
+
+    @staticmethod
+    def open_accessibility_settings():
+        if not IS_ANDROID:
+            print("[desktop] open_accessibility_settings")
+            return False
+        try:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+            Settings = autoclass("android.provider.Settings")
+            intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            PythonActivity.mActivity.startActivity(intent)
+            return True
+        except Exception as e:
+            print("open_accessibility_settings 失败:", e)
+            return False
+
+    @staticmethod
+    def can_draw_overlay():
+        if not IS_ANDROID:
+            return True
+        try:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            return bool(helper.canDrawOverlays(PythonActivity.mActivity))
+        except Exception as e:
+            print("can_draw_overlay 失败:", e)
+            return False
+
+    @staticmethod
+    def show_overlay():
+        if not IS_ANDROID:
+            print("[desktop] show_overlay")
+            return True
+        try:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            return bool(helper.show(PythonActivity.mActivity))
+        except Exception as e:
+            print("show_overlay 失败:", e)
+            return False
+
+    @staticmethod
+    def hide_overlay():
+        if not IS_ANDROID:
+            return
+        try:
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            helper.hide()
+        except Exception:
+            pass
+
+    @staticmethod
+    def overlay_update_status(text):
+        if not IS_ANDROID:
+            return
+        try:
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            helper.updateStatus(str(text))
+        except Exception:
+            pass
+
+    @staticmethod
+    def overlay_set_running(flag):
+        if not IS_ANDROID:
+            return
+        try:
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            helper.setRunning(bool(flag))
+        except Exception:
+            pass
+
+    @staticmethod
+    def overlay_consume_start():
+        if not IS_ANDROID:
+            return False
+        try:
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            return bool(helper.consumeStart())
+        except Exception:
+            return False
+
+    @staticmethod
+    def overlay_stop_requested():
+        if not IS_ANDROID:
+            return False
+        try:
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            return bool(helper.isStopRequested())
+        except Exception:
+            return False
+
+    @staticmethod
+    def overlay_clear_stop():
+        if not IS_ANDROID:
+            return
+        try:
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            helper.clearStop()
+        except Exception:
+            pass
+
+    @staticmethod
+    def overlay_consume_add_step():
+        if not IS_ANDROID:
+            return False
+        try:
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            return bool(helper.consumeAddStep())
+        except Exception:
+            return False
+
+    @staticmethod
+    def overlay_consume_pick_image():
+        if not IS_ANDROID:
+            return False
+        try:
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            return bool(helper.consumePickImage())
+        except Exception:
+            return False
+
+    @staticmethod
+    def overlay_get_action_mode():
+        if not IS_ANDROID:
+            return "click"
+        try:
+            helper = autoclass("org.autotap.FloatingWindowHelper")
+            return str(helper.getActionMode())
+        except Exception:
+            return "click"
 
     @staticmethod
     def pick_image_async(callback):
-        """调系统原生相册/文件选择器选一张图片，自动复制进 App 私有模板库"""
         AndroidBridge._pick_callback = callback
         if not IS_ANDROID:
             print("[desktop] pick_image_async")
             return False
-        try:
-            AndroidBridge._ensure_activity_bind()
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            Intent = autoclass("android.content.Intent")
-            activity = PythonActivity.mActivity
 
-            intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
-            intent.addCategory(Intent.CATEGORY_OPENABLE)
-            intent.setType("image/*")
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Intent = autoclass("android.content.Intent")
+
+        def _do():
             try:
-                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            except Exception:
-                pass
-            activity.startActivityForResult(intent, 1002)
-            return True
-        except Exception as e:
-            print("pick_image_async 失败:", e)
-            return False
+                AndroidBridge._ensure_activity_bind()
+                activity = PythonActivity.mActivity
+                intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                intent.addCategory(Intent.CATEGORY_OPENABLE)
+                intent.setType("image/*")
+                try:
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                except Exception:
+                    pass
+                activity.startActivityForResult(intent, 1002)
+            except Exception as e:
+                print("pick_image_async 失败:", e)
+                cb = AndroidBridge._pick_callback
+                AndroidBridge._pick_callback = None
+                if cb:
+                    Clock.schedule_once(lambda dt: cb(None), 0)
+
+        try:
+            from android.runnable import run_on_ui_thread
+            run_on_ui_thread(_do)()
+        except Exception:
+            _do()
+        return True
 
     @staticmethod
     def _handle_picked_image(result_code, data):
@@ -217,7 +374,7 @@ class AndroidBridge:
                 with open(dst, "wb") as out:
                     shutil.copyfileobj(src, out)
 
-            print("已复制图片进 App 模板库:", dst, "size=", os.path.getsize(dst))
+            print("已复制图片进 App:", dst)
             if cb:
                 Clock.schedule_once(lambda dt: cb(dst), 0)
         except Exception as e:
@@ -234,641 +391,269 @@ def get_template_dir():
     return d
 
 
-def default_template_path():
-    return os.path.join(get_template_dir(), "target.png")
+def get_save_path():
+    app = App.get_running_app()
+    base = app.user_data_dir if app else os.getcwd()
+    return os.path.join(base, "saved_flow.json")
 
 
-# ---------- 模板库弹窗（只列 App 内已有模板 + 顶部按钮系统选图导入） ----------
-class TemplatePickerPopup(Popup):
-    def __init__(self, on_pick, **kwargs):
-        super().__init__(title="模板库 / 导入图片", size_hint=(0.95, 0.92), **kwargs)
-        self.on_pick = on_pick
-        root = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(4))
+# ================= 继承引擎，轮询悬浮窗请求 =================
 
-        # 顶部大按钮：系统选图并复制进 App
-        root.add_widget(Button(
-            text="从手机相册/文件选图并复制进 App",
-            size_hint_y=None,
-            height=dp(44),
-            font_size=sp(13),
-            on_release=self.import_from_phone
-        ))
-
-        self.hint = Label(
-            text=f"App 内模板库：{get_template_dir()}",
-            size_hint_y=None,
-            height=dp(26),
-            font_size=sp(11),
+class AppFlowRunner(fe.FlowRunner):
+    def __init__(self, flow, bridge, shot_path, loops=0,
+                 default_interval_ms=200, stop_event=None,
+                 status_cb=None, on_overlay_add=None, on_overlay_pick=None):
+        super().__init__(
+            flow=flow,
+            bridge=bridge,
+            shot_path=shot_path,
+            loops=loops,
+            default_interval_ms=default_interval_ms,
+            stop_event=stop_event,
+            status_cb=status_cb,
         )
-        root.add_widget(self.hint)
+        self.on_overlay_add = on_overlay_add
+        self.on_overlay_pick = on_overlay_pick
 
-        self.chooser = FileChooserListView(
-            path=get_template_dir(),
-            filters=["*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp"],
-        )
-        root.add_widget(self.chooser)
-
-        btns = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        btns.add_widget(Button(text="使用此图", on_release=self.use_selected))
-        btns.add_widget(Button(text="删除模板", on_release=self.delete_selected))
-        btns.add_widget(Button(text="取消", on_release=lambda *a: self.dismiss()))
-        root.add_widget(btns)
-        self.content = root
-
-    def import_from_phone(self, *a):
-        self.hint.text = "正在打开系统选择器..."
-        AndroidBridge.pick_image_async(self._on_system_picked)
-
-    def _on_system_picked(self, path):
-        if not path:
-            self.hint.text = "未选择图片或复制失败"
-            return
-        self.on_pick(path)
-        self.dismiss()
-
-    def use_selected(self, *a):
-        sel = self.chooser.selection
-        if not sel:
-            return
-        src = sel[0]
-        if not os.path.isfile(src):
-            return
-        self.on_pick(src)
-        self.dismiss()
-
-    def delete_selected(self, *a):
-        sel = self.chooser.selection
-        if not sel:
-            return
-        p = os.path.abspath(sel[0])
-        lib = os.path.abspath(get_template_dir())
-        if p.startswith(lib + os.sep) and os.path.isfile(p):
-            try:
-                os.remove(p)
-                self.chooser.path = lib
-            except Exception as e:
-                print("删除失败:", e)
-
-
-# ---------- 模板读取与匹配 ----------
-def load_template_gray(path, ratio):
-    if not path or not os.path.exists(path):
-        raise FileNotFoundError(f"模板不存在：{path}")
-
-    img = CoreImage(path)
-    tex = img.texture
-    w, h = tex.size
-    data = tex.pixels
-
-    gtw = max(1, int(round(w / ratio)))
-    gth = max(1, int(round(h / ratio)))
-    out = bytearray(gtw * gth)
-
-    for gy in range(gth):
-        y0 = int((gth - 1 - gy) * h / gth)
-        y1 = max(y0 + 1, int((gth - gy) * h / gth))
-        for gx in range(gtw):
-            x0 = int(gx * w / gtw)
-            x1 = max(x0 + 1, int((gx + 1) * w / gtw))
-            s = 0
-            c = 0
-            for yy in range(y0, y1):
-                row_off = yy * w * 4
-                for xx in range(x0, x1):
-                    idx = row_off + xx * 4
-                    r = data[idx]
-                    g = data[idx + 1]
-                    b = data[idx + 2]
-                    s += (r * 77 + g * 150 + b * 29) >> 8
-                    c += 1
-            out[gy * gtw + gx] = s // c if c else 0
-
-    return bytes(out), gtw, gth
-
-
-def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
-    if tw > sw or th > sh or tw <= 0 or th <= 0:
-        return None
-
-    tpl = list(tpl_bytes)
-    n = tw * th
-    max_allowed = max(1, int((1.0 - threshold) * 255.0))
-    step = 2 if (sw > 180 or sh > 320) else 1
-
-    best_sad = 10 ** 9
-    best_x = best_y = 0
-
-    for y in range(0, sh - th + 1, step):
-        row_base = y * sw
-        for x in range(0, sw - tw + 1, step):
-            sad = 0
-            k = 0
-            limit = best_sad if best_sad < max_allowed * n else max_allowed * n
-            for ty in range(th):
-                srow = row_base + (y + ty) * sw + x
-                for tx in range(tw):
-                    d = screen_bytes[srow + tx] - tpl[k]
-                    if d < 0:
-                        d = -d
-                    sad += d
-                    k += 1
-                    if sad > limit:
-                        break
-                if sad > limit:
-                    break
-            if sad < best_sad:
-                best_sad = sad
-                best_x, best_y = x, y
-
-    if best_sad > max_allowed * n:
-        return None
-
-    cx0, cy0 = best_x, best_y
-    x_min = max(0, cx0 - step)
-    x_max = min(sw - tw, cx0 + step)
-    y_min = max(0, cy0 - step)
-    y_max = min(sh - th, cy0 + step)
-
-    for y in range(y_min, y_max + 1):
-        row_base = y * sw
-        for x in range(x_min, x_max + 1):
-            sad = 0
-            k = 0
-            for ty in range(th):
-                srow = row_base + (y + ty) * sw + x
-                for tx in range(tw):
-                    d = screen_bytes[srow + tx] - tpl[k]
-                    if d < 0:
-                        d = -d
-                    sad += d
-                    k += 1
-            if sad < best_sad:
-                best_sad = sad
-                best_x, best_y = x, y
-
-    score = 1.0 - (best_sad / (255.0 * n))
-    return best_x + tw / 2.0, best_y + th / 2.0, score
-
-
-class Worker(threading.Thread):
-    def __init__(self, steps, loops, default_interval, stop_event, status_cb):
-        super().__init__(daemon=True)
-        self.steps = steps
-        self.loops = loops
-        self.default_interval = default_interval
-        self.stop_event = stop_event
-        self.status_cb = status_cb
-
-    def emit(self, msg):
-        self.status_cb(msg)
-
-    def run(self):
-        app = App.get_running_app()
-        shot_path = os.path.join(app.user_data_dir, "screen.gray")
-
-        round_idx = 0
+    def poll_overlay_actions(self):
+        # 悬浮窗“加”
         try:
-            while not self.stop_event.is_set():
-                round_idx += 1
-                if self.loops != 0 and round_idx > self.loops:
-                    break
-                self.emit(f"第 {round_idx} 轮")
-
-                ok = self.exec_steps(self.steps, shot_path, "主流程")
-                if not ok and not self.stop_event.is_set():
-                    self.emit("主流程中止")
-
-                self.stop_event.wait(0.05)
-
-        except Exception as e:
-            self.emit(f"运行错误：{type(e).__name__}: {e}")
-        finally:
-            self.emit("已停止")
-
-    def wait_interval(self, step):
-        interval = step.get("interval")
-        if interval in (None, ""):
-            interval = self.default_interval
-        try:
-            interval = float(interval)
+            if self.bridge.overlay_consume_add_step():
+                mode = self.bridge.overlay_get_action_mode()
+                if self.on_overlay_add:
+                    self.on_overlay_add(mode)
         except Exception:
-            interval = self.default_interval
-        if interval > 0:
-            return not self.stop_event.wait(interval)
-        return True
+            pass
 
-    def exec_steps(self, steps, shot_path, prefix=""):
-        for i, step in enumerate(steps):
-            if self.stop_event.is_set():
-                return False
+        # 悬浮窗“图片/相对”
+        try:
+            if self.bridge.overlay_consume_pick_image():
+                mode = self.bridge.overlay_get_action_mode()
+                if self.on_overlay_pick:
+                    self.on_overlay_pick(mode)
+        except Exception:
+            pass
 
-            label = f"{prefix}·{i + 1}/{len(steps)}:{step.get('type')}"
-            self.emit(label)
-
-            ok, found = self.exec_step(step, shot_path, prefix)
-
-            if step.get("type") == "image":
-                if found:
-                    sub = step.get("sub_steps") or []
-                    if sub:
-                        self.emit(f"{prefix} 找到图，进入子流程({len(sub)}步)")
-                        sub_ok = self.exec_steps(sub, shot_path, prefix=" 子")
-                        if not sub_ok and not self.stop_event.is_set():
-                            return False
-                else:
-                    self.emit(f"{prefix} 未找到图，跳过子流程")
-                    if not step.get("optional", True):
-                        return False
-            else:
-                if not ok:
-                    return False
-
-            if not self.wait_interval(step):
-                return False
-
-        return True
-
-    def exec_step(self, step, shot_path, prefix=""):
-        t = step.get("type")
-
-        if t == "wait":
-            end = time.time() + float(step.get("seconds", 1.0))
-            while time.time() < end:
-                if self.stop_event.is_set():
-                    return False, False
-                time.sleep(0.05)
-            return True, False
-
-        if t == "coord":
-            x, y = step.get("pos", [0, 0])
-            self.emit(f"{prefix} 点击坐标 ({x},{y})")
-            return AndroidBridge.click(x, y), False
-
-        if t == "image":
-            path = step.get("template", "")
-            threshold = float(step.get("threshold", DEFAULT_THRESHOLD))
-            timeout = float(step.get("timeout", 5.0))
-            dx, dy = step.get("offset", [0, 0])
-
-            sw_px = AndroidBridge.screen_width()
-            ratio = sw_px / float(GRID_W)
-
-            try:
-                tpl_bytes, tw, th = load_template_gray(path, ratio)
-            except Exception as e:
-                self.emit(f"{prefix} 模板错误：{e}")
-                return False, False
-
-            start = time.time()
-            while not self.stop_event.is_set():
-                if not AndroidBridge.capture_gray(shot_path):
-                    self.emit(f"{prefix} 截屏失败：请先点“授权截屏”")
-                    return False, False
-
-                with open(shot_path, "rb") as f:
-                    screen_bytes = f.read()
-
-                sw = GRID_W
-                sh = len(screen_bytes) // sw
-                if sh <= 0:
-                    self.emit(f"{prefix} 截图尺寸异常")
-                    return False, False
-
-                found = match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold)
-                if found:
-                    cx_g, cy_g, score = found
-                    tx = int(cx_g * ratio) + int(dx)
-                    ty = int(cy_g * ratio) + int(dy)
-                    self.emit(f"{prefix} 找到图 score={score:.2f}，点击({tx},{ty})")
-                    clicked = AndroidBridge.click(tx, ty)
-                    return clicked, True
-
-                if timeout <= 0 or time.time() - start >= timeout:
-                    self.emit(f"{prefix} 找图超时")
-                    return False, False
-
-                self.stop_event.wait(0.2)
-
-            return False, False
-
-        self.emit(f"{prefix} 未知步骤：{t}")
-        return False, False
+    def abort_now(self):
+        self.poll_overlay_actions()
+        return super().abort_now()
 
 
-def mk_label(text, width=dp(44)):
-    return Label(
-        text=text,
-        size_hint_x=None,
-        width=width,
-        font_size=sp(13),
-        halign="left",
-        valign="middle",
-    )
+# ================= 主界面 =================
 
-
-def mk_input(text, size_hint_x=1):
-    return TextInput(
-        text=text,
-        multiline=False,
-        size_hint_x=size_hint_x,
-        font_size=sp(14),
-        padding=(dp(4), dp(9), dp(4), dp(4)),
-    )
-
-
-def mk_button(text, on_release=None, width=None):
-    kw = {"text": text, "on_release": on_release, "font_size": sp(12)}
+def mk_btn(text, cb=None, width=None, fs=11):
+    kw = {"text": text, "on_release": cb, "font_size": sp(fs)}
     if width is not None:
         kw["size_hint_x"] = None
-        kw["width"] = width
+        kw["width"] = dp(width)
     return Button(**kw)
-
-
-def step_brief(step):
-    t = step.get("type")
-    if t == "image":
-        name = os.path.basename(step.get("template", ""))
-        sub_n = len(step.get("sub_steps") or [])
-        return f"找图 {name} (子{sub_n})"
-    if t == "coord":
-        x, y = step.get("pos", [0, 0])
-        return f"点({x},{y})"
-    if t == "wait":
-        return f"等{step.get('seconds', 1.0)}s"
-    return str(t)
 
 
 class MainUI(BoxLayout):
     def __init__(self, **kwargs):
-        super().__init__(orientation="vertical", padding=dp(6), spacing=dp(5), **kwargs)
+        super().__init__(orientation="vertical", padding=dp(4), spacing=dp(3), **kwargs)
 
-        self.steps = []
-        self.flow_stack = [("主流程", self.steps)]
         self.stop_event = threading.Event()
         self.worker = None
 
-        # 行0：权限
-        row0 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        row0.add_widget(mk_button("授权截屏", lambda *a: AndroidBridge.request_capture(), width=dp(76)))
-        row0.add_widget(mk_button("导入图片", self.import_image_direct, width=dp(76)))
-        row0.add_widget(Label(
-            text="无障碍服务也要打开",
-            font_size=sp(11),
-            halign="left",
-            valign="middle",
-        ))
+        # 流程数据
+        self.flow = fe.default_flow()
+        self._load_saved_quietly()
+
+        # 顶部权限/执行栏
+        row0 = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(3))
+        row0.add_widget(mk_btn("截屏授权", lambda *a: AndroidBridge.request_capture(), 58))
+        row0.add_widget(mk_btn("悬浮窗权限", self._req_overlay, 68))
+        row0.add_widget(mk_btn("无障碍", lambda *a: AndroidBridge.open_accessibility_settings(), 52))
+        row0.add_widget(mk_btn("悬浮窗", self._show_overlay, 48))
+        row0.add_widget(mk_btn("保存", self._save_flow, 40))
+        row0.add_widget(mk_btn("读取", self._load_flow, 40))
         self.add_widget(row0)
 
-        # 行1：模板 + 选图 + 阈值
-        row1 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        self.tpl_input = mk_input(default_template_path(), size_hint_x=2)
-        self.threshold_input = mk_input("0.78", size_hint_x=1)
-        row1.add_widget(mk_label("模板:", dp(36)))
-        row1.add_widget(self.tpl_input)
-        row1.add_widget(mk_button("模板库", self.open_picker, width=dp(56)))
-        row1.add_widget(mk_label("阈值:", dp(36)))
-        row1.add_widget(self.threshold_input)
+        # 执行栏
+        row1 = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(3))
+        self.loop_input = fe_input("0", width=36)
+        self.interval_input = fe_input("200", width=48)
+        row1.add_widget(fe_label("循环:", 34))
+        row1.add_widget(self.loop_input)
+        row1.add_widget(fe_label("间隔ms:", 52))
+        row1.add_widget(self.interval_input)
+        row1.add_widget(mk_btn("开始执行", self._start, 68, 12))
+        row1.add_widget(mk_btn("停止", self._stop, 44, 12))
+        self.status_lbl = fe_label("就绪", 120, 11)
+        row1.add_widget(self.status_lbl)
         self.add_widget(row1)
 
-        # 行2：dx/dy/间隔 + 加找图
-        row2 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        self.dx_input = mk_input("0", size_hint_x=1)
-        self.dy_input = mk_input("0", size_hint_x=1)
-        self.interval_input = mk_input("", size_hint_x=1)
-        row2.add_widget(mk_label("dx:", dp(26)))
-        row2.add_widget(self.dx_input)
-        row2.add_widget(mk_label("dy:", dp(26)))
-        row2.add_widget(self.dy_input)
-        row2.add_widget(mk_label("步隔:", dp(36)))
-        row2.add_widget(self.interval_input)
-        row2.add_widget(mk_button("加找图点击", self.add_image_step, width=dp(90)))
-        self.add_widget(row2)
-
-        # 行3：坐标 + 等待
-        row3 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        self.x_input = mk_input("400", size_hint_x=1)
-        self.y_input = mk_input("300", size_hint_x=1)
-        row3.add_widget(mk_label("X:", dp(22)))
-        row3.add_widget(self.x_input)
-        row3.add_widget(mk_label("Y:", dp(22)))
-        row3.add_widget(self.y_input)
-        row3.add_widget(mk_button("加坐标点击", self.add_coord_step, width=dp(84)))
-        row3.add_widget(mk_button("加等待1秒", self.add_wait_step, width=dp(78)))
-        self.add_widget(row3)
-
-        # 子流程导航
-        row_nav = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        self.flow_label = Label(text="当前: 主流程", size_hint_x=None, width=dp(100), font_size=sp(11))
-        self.step_spinner = Spinner(text="选中步骤", values=[], font_size=sp(11))
-        row_nav.add_widget(self.flow_label)
-        row_nav.add_widget(self.step_spinner)
-        row_nav.add_widget(mk_button("进子流程", self.enter_subflow, width=dp(66)))
-        row_nav.add_widget(mk_button("返回主", self.back_to_main, width=dp(52)))
-        row_nav.add_widget(mk_button("删选中", self.delete_selected_step, width=dp(52)))
-        self.add_widget(row_nav)
-
-        scroll = ScrollView(size_hint=(1, 1))
-        self.step_label = Label(
-            text="暂无步骤",
-            size_hint_y=None,
-            halign="left",
-            valign="top",
-            font_size=sp(12),
-            padding=(dp(4), dp(4)),
+        # 流程图主体
+        self.flow_screen = FlowScreen(
+            self.flow,
+            AndroidBridge,
+            on_exit=self._on_flow_root_back,
         )
-        self.step_label.bind(
-            texture_size=lambda inst, val: setattr(inst, "height", val[1])
-        )
-        scroll.add_widget(self.step_label)
-        self.add_widget(scroll)
-
-        # 底部控制
-        row4 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        self.loop_input = mk_input("1", size_hint_x=1)
-        self.default_interval_input = mk_input("0.2", size_hint_x=1)
-        row4.add_widget(mk_label("循环(0无限):", dp(80)))
-        row4.add_widget(self.loop_input)
-        row4.add_widget(mk_label("默认间隔:", dp(60)))
-        row4.add_widget(self.default_interval_input)
-        row4.add_widget(mk_button("开始", self.start_run, width=dp(50)))
-        row4.add_widget(mk_button("停止", self.stop_run, width=dp(50)))
-        row4.add_widget(mk_button("清空", self.clear_steps, width=dp(50)))
-        self.add_widget(row4)
-
-        self.status = Label(
-            text="就绪：点“导入图片”选图复制进App",
-            size_hint_y=None,
-            height=dp(26),
-            font_size=sp(11),
-        )
-        self.add_widget(self.status)
-
-        self.refresh_steps()
-
-    def current_list(self):
-        return self.flow_stack[-1][1]
-
-    def current_name(self):
-        return self.flow_stack[-1][0]
-
-    def import_image_direct(self, *a):
-        self.set_status("正在打开系统相册/文件选择器...")
-        AndroidBridge.pick_image_async(self.on_template_picked)
-
-    def open_picker(self, *a):
-        TemplatePickerPopup(self.on_template_picked).open()
-
-    def on_template_picked(self, path):
-        if not path:
-            self.set_status("未导入图片")
-            return
-        self.tpl_input.text = path
-        self.set_status(f"已复制进App：{os.path.basename(path)}")
-
-    def build_tree_text(self, steps, indent=0):
-        lines = []
-        pad = "  " * indent
-        for i, s in enumerate(steps, 1):
-            lines.append(f"{pad}{i}. {step_brief(s)}")
-            sub = s.get("sub_steps") or []
-            if sub:
-                lines.extend(self.build_tree_text(sub, indent + 1))
-        return lines
-
-    def refresh_steps(self):
-        cur = self.current_list()
-        self.flow_label.text = f"当前: {self.current_name()}"
-        self.step_spinner.values = [
-            f"{i}. {step_brief(s)}" for i, s in enumerate(cur, 1)
-        ]
-        self.step_spinner.text = "选中步骤" if cur else "空"
-
-        lines = self.build_tree_text(self.steps)
-        self.step_label.text = "\n".join(lines) if lines else "暂无步骤"
-
-    def get_selected_index(self):
-        txt = self.step_spinner.text
-        if not txt or "." not in txt:
-            return None
-        try:
-            return int(txt.split(".", 1)[0]) - 1
-        except Exception:
-            return None
-
-    def enter_subflow(self, *a):
-        idx = self.get_selected_index()
-        cur = self.current_list()
-        if idx is None or idx < 0 or idx >= len(cur):
-            self.set_status("先在下拉框选中一个找图步骤")
-            return
-        step = cur[idx]
-        if step.get("type") != "image":
-            self.set_status("只有找图步骤才能进子流程")
-            return
-        if "sub_steps" not in step or not isinstance(step["sub_steps"], list):
-            step["sub_steps"] = []
-        name = f"子:{os.path.basename(step.get('template', ''))}"
-        self.flow_stack.append((name, step["sub_steps"]))
-        self.refresh_steps()
-        self.set_status(f"进入 {name}")
-
-    def back_to_main(self, *a):
-        if len(self.flow_stack) > 1:
-            self.flow_stack.pop()
-            self.refresh_steps()
-            self.set_status("返回主流程")
-
-    def delete_selected_step(self, *a):
-        idx = self.get_selected_index()
-        cur = self.current_list()
-        if idx is None or idx < 0 or idx >= len(cur):
-            self.set_status("先选中要删的步骤")
-            return
-        del cur[idx]
-        self.refresh_steps()
-        self.set_status("已删除")
-
-    def add_image_step(self, *a):
-        try:
-            path = self.tpl_input.text.strip()
-            if not path:
-                raise ValueError("模板路径不能为空，请先点“导入图片”")
-            if not os.path.exists(path):
-                raise ValueError("模板文件不存在，请先点“导入图片”复制进App")
-
-            interval_text = self.interval_input.text.strip()
-            interval = float(interval_text) if interval_text else None
-
-            step = {
-                "type": "image",
-                "template": path,
-                "threshold": float(self.threshold_input.text or DEFAULT_THRESHOLD),
-                "timeout": 5.0,
-                "offset": [
-                    int(float(self.dx_input.text or 0)),
-                    int(float(self.dy_input.text or 0)),
-                ],
-                "optional": True,
-                "sub_steps": [],
-            }
-            if interval is not None:
-                step["interval"] = interval
-            self.current_list().append(step)
-            self.refresh_steps()
-        except Exception as e:
-            self.set_status(f"添加失败：{e}")
-
-    def add_coord_step(self, *a):
-        try:
-            step = {
-                "type": "coord",
-                "pos": [int(float(self.x_input.text)), int(float(self.y_input.text))],
-            }
-            self.current_list().append(step)
-            self.refresh_steps()
-        except Exception as e:
-            self.set_status(f"添加失败：{e}")
-
-    def add_wait_step(self, *a):
-        self.current_list().append({"type": "wait", "seconds": 1.0})
-        self.refresh_steps()
-
-    def clear_steps(self, *a):
-        self.steps.clear()
-        self.flow_stack = [("主流程", self.steps)]
-        self.refresh_steps()
-        self.set_status("已清空")
+        self.add_widget(self.flow_screen)
 
     def set_status(self, msg):
-        Clock.schedule_once(lambda dt: setattr(self.status, "text", msg), 0)
+        def _upd(dt):
+            self.status_lbl.text = str(msg)
+        Clock.schedule_once(_upd, 0)
 
-    def start_run(self, *a):
+    def _on_flow_root_back(self):
+        self.set_status("已在主流程顶层")
+
+    def _req_overlay(self, *a):
+        if AndroidBridge.can_draw_overlay():
+            self.set_status("悬浮窗权限已开")
+        else:
+            self.set_status("去系统设置打开“显示在其他应用上层”")
+            AndroidBridge.open_overlay_settings()
+
+    def _show_overlay(self, *a):
+        if not AndroidBridge.can_draw_overlay():
+            self.set_status("先开悬浮窗权限")
+            AndroidBridge.open_overlay_settings()
+            return
+        if AndroidBridge.show_overlay():
+            self.set_status("悬浮窗已显示")
+        else:
+            self.set_status("显示悬浮窗失败")
+
+    def _save_flow(self, *a):
+        try:
+            path = get_save_path()
+            fe.save_flow(self.flow, path)
+            self.set_status(f"已保存: {os.path.basename(path)}")
+        except Exception as e:
+            self.set_status(f"保存失败: {e}")
+
+    def _load_flow(self, *a):
+        try:
+            path = get_save_path()
+            if not os.path.exists(path):
+                self.set_status("没有存档")
+                return
+            self.flow = fe.load_flow(path)
+            self.flow_screen.flow_stack = [("主流程", self.flow)]
+            self.flow_screen.refresh()
+            self.set_status("已读取存档")
+        except Exception as e:
+            self.set_status(f"读取失败: {e}")
+
+    def _load_saved_quietly(self):
+        try:
+            path = get_save_path()
+            if os.path.exists(path):
+                self.flow = fe.load_flow(path)
+        except Exception:
+            pass
+
+    def _append_node(self, node):
+        nodes = self.flow.setdefault("nodes", [])
+        nodes.append(node)
+        if not self.flow.get("start_id"):
+            self.flow["start_id"] = node["id"]
+        if len(nodes) >= 2:
+            prev = nodes[-2]
+            if not fe.next_edges(self.flow, prev["id"]):
+                self.flow.setdefault("edges", []).append(
+                    fe.default_edge(prev["id"], node["id"], 100)
+                )
+        Clock.schedule_once(lambda dt: self.flow_screen.refresh(), 0)
+
+    def _overlay_add_node(self, mode):
+        # 跨应用悬浮窗点“加”：按当前动作模式追加一个默认节点
+        node = fe.default_node(mode)
+        sw = AndroidBridge.screen_width()
+        cx = max(200, sw // 2)
+        cy = max(200, 600)
+        node["coord"] = [cx, cy]
+        if mode == "swipe":
+            node["end_coord"] = [cx, max(50, cy - 300)]
+        self._append_node(node)
+        self.set_status(f"悬浮窗已加: {mode}")
+        AndroidBridge.overlay_update_status(f"加:{mode}")
+
+    def _overlay_pick_and_add(self, mode):
+        # 跨应用悬浮窗点“图片/相对”：选图并追加一个相对图坐标节点
+        def cb(path):
+            if not path:
+                self.set_status("取消选图")
+                return
+            node = fe.default_node(mode)
+            node["image"] = path
+            node["offset"] = [0, 0]
+            if mode == "swipe":
+                node["end_offset"] = [0, -300]
+            self._append_node(node)
+            self.set_status(f"已加图节点: {os.path.basename(path)}")
+            AndroidBridge.overlay_update_status("已加图节点")
+
+        AndroidBridge.pick_image_async(cb)
+
+    def _start(self, *a):
         if self.worker and self.worker.is_alive():
             return
-        if not self.steps:
-            self.set_status("请先添加步骤")
+        if not self.flow.get("nodes"):
+            self.set_status("流程为空，先加步骤")
             return
 
+        if not AndroidBridge.can_draw_overlay():
+            self.set_status("请先给悬浮窗权限")
+            AndroidBridge.open_overlay_settings()
+            return
+
+        AndroidBridge.overlay_clear_stop()
+        AndroidBridge.show_overlay()
+        AndroidBridge.overlay_set_running(True)
+
         try:
-            loops = int(self.loop_input.text or 1)
-            default_interval = float(self.default_interval_input.text or 0)
+            loops = int(self.loop_input.text or 0)
+            interval_ms = float(self.interval_input.text or 200)
         except Exception:
             self.set_status("循环/间隔参数错误")
             return
 
+        app = App.get_running_app()
+        shot_path = os.path.join(app.user_data_dir, "screen.gray")
+
         self.stop_event.clear()
-        self.worker = Worker(
-            self.steps,
-            loops,
-            default_interval,
-            self.stop_event,
-            self.set_status,
+        self.worker = AppFlowRunner(
+            flow=self.flow,
+            bridge=AndroidBridge,
+            shot_path=shot_path,
+            loops=loops,
+            default_interval_ms=interval_ms,
+            stop_event=self.stop_event,
+            status_cb=self.set_status,
+            on_overlay_add=self._overlay_add_node,
+            on_overlay_pick=self._overlay_pick_and_add,
         )
         self.worker.start()
+        self.set_status("已开始：切到目标应用，用悬浮窗控制")
 
-    def stop_run(self, *a):
+    def _stop(self, *a):
         self.stop_event.set()
+        AndroidBridge.overlay_set_running(False)
         self.set_status("正在停止...")
+
+
+def fe_input(text="", width=40):
+    from kivy.uix.textinput import TextInput
+    return TextInput(
+        text=str(text),
+        multiline=False,
+        size_hint_x=None,
+        width=dp(width),
+        font_size=sp(13),
+        padding=(dp(3), dp(7), dp(3), dp(3)),
+    )
+
+
+def fe_label(text="", width=None, fs=12):
+    kw = {"text": text, "font_size": sp(fs), "halign": "left", "valign": "middle"}
+    if width is not None:
+        kw["size_hint_x"] = None
+        kw["width"] = dp(width)
+    return Label(**kw)
 
 
 class AutoTapApp(App):
