@@ -3,9 +3,36 @@ import json
 import time
 import threading
 
+from kivy.core.text import LabelBase
+from kivy.resources import resource_find
+
+
+# ---------- 先注册中文字体，再创建界面 ----------
+def register_cn_font():
+    names = ("simhei.ttf", "NotoSansSC-Regular.ttf", "DroidSansFallback.ttf")
+    candidates = []
+    for name in names:
+        p = resource_find(name)
+        if p:
+            candidates.append(p)
+        candidates.append(os.path.join(os.getcwd(), name))
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
+
+    for p in candidates:
+        if p and os.path.exists(p):
+            LabelBase.register(name="Roboto", fn_regular=p)
+            LabelBase.register(name="CNFont", fn_regular=p)
+            print("registered font:", p)
+            return p
+    print("CN font not found, Chinese may show boxes")
+    return None
+
+
+register_cn_font()
+
 from kivy.app import App
 from kivy.clock import Clock
-from kivy.core.image import Image as CoreImage
+from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
@@ -13,7 +40,7 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 
 # ---------- 常量 ----------
-GRID_W = 240          # 截屏降采样后的宽度（越小越快，越小越不精细）
+GRID_W = 240
 DEFAULT_THRESHOLD = 0.78
 
 # ---------- 安卓桥 ----------
@@ -51,8 +78,9 @@ class AndroidBridge:
                 try:
                     helper = autoclass("org.autotap.ScreenCaptureHelper")
                     helper.onResult(result_code, data)
+                    print("截屏授权结果:", result_code)
                 except Exception as e:
-                    print("授权回调失败:", e)
+                    print("截屏授权回调失败:", e)
 
         activity.bind(on_activity_result=on_result)
         AndroidBridge._activity_bound = True
@@ -95,20 +123,17 @@ class AndroidBridge:
             return 1080
 
 
-# ---------- 模板加载：Kivy CoreImage → 灰度网格 ----------
+# ---------- 模板读取：Kivy CoreImage -> 灰度网格 ----------
 def load_template_gray(path, ratio):
-    """
-    现象：读取模板图片，按屏幕到网格的缩放比例降采样，转成灰度字节。
-    ratio = 手机屏幕原始宽 / GRID_W
-    返回 (gray_bytes, tw, th)
-    """
     if not path or not os.path.exists(path):
         raise FileNotFoundError(f"模板不存在：{path}")
 
+    img = CoreImage(path) if False else None  # placeholder, 下面真正导入
+    from kivy.core.image import Image as CoreImage
     img = CoreImage(path)
     tex = img.texture
     w, h = tex.size
-    data = tex.pixels  # RGBA bytes, 通常自下而上
+    data = tex.pixels
 
     gtw = max(1, int(round(w / ratio)))
     gth = max(1, int(round(h / ratio)))
@@ -116,7 +141,6 @@ def load_template_gray(path, ratio):
     out = bytearray(gtw * gth)
 
     for gy in range(gth):
-        # 纹理 y 自下而上，翻转成自上而下，和 Java 截图一致
         y0 = int((gth - 1 - gy) * h / gth)
         y1 = max(y0 + 1, int((gth - gy) * h / gth))
         for gx in range(gtw):
@@ -140,11 +164,6 @@ def load_template_gray(path, ratio):
 
 # ---------- 纯 Python 模板匹配 ----------
 def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
-    """
-    现象：在降采样后的灰度屏幕里找小图最像的位置。
-    用平均绝对差（SAD）近似相似度：score = 1 - sad/255。
-    返回 (cx, cy, score)，坐标是屏幕原始像素中心。
-    """
     if tw > sw or th > sh or tw <= 0 or th <= 0:
         return None
 
@@ -154,7 +173,6 @@ def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
     if max_allowed < 1:
         max_allowed = 1
 
-    # 粗搜步长，大屏幕先 2 格一搜
     step = 2 if (sw > 180 or sh > 320) else 1
 
     best_sad = 10 ** 9
@@ -165,6 +183,7 @@ def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
         for x in range(0, sw - tw + 1, step):
             sad = 0
             k = 0
+            limit = best_sad if best_sad < max_allowed * n else max_allowed * n
             for ty in range(th):
                 srow = row_base + (y + ty) * sw + x
                 for tx in range(tw):
@@ -172,10 +191,10 @@ def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
                     if d < 0:
                         d = -d
                     sad += d
-                    if sad > best_sad and sad > max_allowed * n:
-                        break
                     k += 1
-                if sad > best_sad and sad > max_allowed * n:
+                    if sad > limit:
+                        break
+                if sad > limit:
                     break
             if sad < best_sad:
                 best_sad = sad
@@ -184,7 +203,6 @@ def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
     if best_sad > max_allowed * n:
         return None
 
-    # 精细搜索：在粗搜中心附近 ±2 格，步长 1
     cx0 = best_x
     cy0 = best_y
     x_min = max(0, cx0 - step)
@@ -321,7 +339,6 @@ class Worker(threading.Thread):
                 found = match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold)
                 if found:
                     cx_g, cy_g, score = found
-                    # 网格坐标 → 手机原始像素坐标
                     cx_px = int(cx_g * ratio)
                     cy_px = int(cy_g * ratio)
                     tx = cx_px + int(dx)
@@ -342,71 +359,124 @@ class Worker(threading.Thread):
 
 
 # ---------- 主界面 ----------
+def mk_label(text, width=dp(44)):
+    return Label(
+        text=text,
+        size_hint_x=None,
+        width=width,
+        font_size=sp(13),
+        halign="left",
+        valign="middle",
+    )
+
+
+def mk_input(text, size_hint_x=1):
+    return TextInput(
+        text=text,
+        multiline=False,
+        size_hint_x=size_hint_x,
+        font_size=sp(14),
+        padding=(dp(4), dp(9), dp(4), dp(4)),
+    )
+
+
+def mk_button(text, on_release=None, width=None):
+    kw = {
+        "text": text,
+        "on_release": on_release,
+        "font_size": sp(13),
+    }
+    if width is not None:
+        kw["size_hint_x"] = None
+        kw["width"] = width
+    return Button(**kw)
+
+
 class MainUI(BoxLayout):
     def __init__(self, **kwargs):
-        super().__init__(orientation="vertical", padding=8, spacing=6, **kwargs)
+        super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kwargs)
 
         self.steps = []
         self.stop_event = threading.Event()
         self.worker = None
 
-        row0 = BoxLayout(size_hint_y=None, height=44, spacing=6)
-        row0.add_widget(Button(text="授权截屏", on_release=lambda *a: AndroidBridge.request_capture()))
-        row0.add_widget(Label(text="并到系统设置→无障碍 开启本应用服务"))
+        # 行0：授权截屏
+        row0 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+        row0.add_widget(mk_button("授权截屏", lambda *a: AndroidBridge.request_capture(), width=dp(90)))
+        row0.add_widget(Label(
+            text="并到系统设置→无障碍 开启本应用服务",
+            font_size=sp(12),
+            halign="left",
+            valign="middle",
+        ))
         self.add_widget(row0)
 
-        row1 = BoxLayout(size_hint_y=None, height=44, spacing=4)
-        self.tpl_input = TextInput(text="/sdcard/Download/target.png", multiline=False, size_hint_x=3)
-        self.threshold_input = TextInput(text="0.78", multiline=False, size_hint_x=1)
-        row1.add_widget(Label(text="模板:"))
+        # 行1：模板 + 阈值
+        row1 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+        self.tpl_input = mk_input("/sdcard/Download/target.png", size_hint_x=3)
+        self.threshold_input = mk_input("0.78", size_hint_x=1)
+        row1.add_widget(mk_label("模板:", dp(44)))
         row1.add_widget(self.tpl_input)
-        row1.add_widget(Label(text="阈值:"))
+        row1.add_widget(mk_label("阈值:", dp(44)))
         row1.add_widget(self.threshold_input)
         self.add_widget(row1)
 
-        row2 = BoxLayout(size_hint_y=None, height=44, spacing=4)
-        self.dx_input = TextInput(text="0", multiline=False)
-        self.dy_input = TextInput(text="0", multiline=False)
-        self.interval_input = TextInput(text="", multiline=False)
-        row2.add_widget(Label(text="dx:"))
+        # 行2：dx/dy/间隔 + 加找图
+        row2 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+        self.dx_input = mk_input("0", size_hint_x=1)
+        self.dy_input = mk_input("0", size_hint_x=1)
+        self.interval_input = mk_input("", size_hint_x=1)
+        row2.add_widget(mk_label("dx:", dp(32)))
         row2.add_widget(self.dx_input)
-        row2.add_widget(Label(text="dy:"))
+        row2.add_widget(mk_label("dy:", dp(32)))
         row2.add_widget(self.dy_input)
-        row2.add_widget(Label(text="步间隔:"))
+        row2.add_widget(mk_label("步隔:", dp(44)))
         row2.add_widget(self.interval_input)
-        row2.add_widget(Button(text="加找图点击", on_release=self.add_image_step))
+        row2.add_widget(mk_button("加找图点击", self.add_image_step, width=dp(96)))
         self.add_widget(row2)
 
-        row3 = BoxLayout(size_hint_y=None, height=44, spacing=4)
-        self.x_input = TextInput(text="400", multiline=False)
-        self.y_input = TextInput(text="300", multiline=False)
-        row3.add_widget(Label(text="X:"))
+        # 行3：坐标点击 + 等待
+        row3 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+        self.x_input = mk_input("400", size_hint_x=1)
+        self.y_input = mk_input("300", size_hint_x=1)
+        row3.add_widget(mk_label("X:", dp(26)))
         row3.add_widget(self.x_input)
-        row3.add_widget(Label(text="Y:"))
+        row3.add_widget(mk_label("Y:", dp(26)))
         row3.add_widget(self.y_input)
-        row3.add_widget(Button(text="加坐标点击", on_release=self.add_coord_step))
-        row3.add_widget(Button(text="加等待1秒", on_release=self.add_wait_step))
+        row3.add_widget(mk_button("加坐标点击", self.add_coord_step, width=dp(90)))
+        row3.add_widget(mk_button("加等待1秒", self.add_wait_step, width=dp(82)))
         self.add_widget(row3)
 
-        scroll = ScrollView()
-        self.step_label = Label(text="暂无步骤", size_hint_y=None, halign="left", valign="top")
-        self.step_label.bind(texture_size=lambda inst, val: setattr(inst, "height", val[1]))
+        # 步骤显示
+        scroll = ScrollView(size_hint=(1, 1))
+        self.step_label = Label(
+            text="暂无步骤",
+            size_hint_y=None,
+            halign="left",
+            valign="top",
+            font_size=sp(13),
+            padding=(dp(4), dp(4)),
+        )
+        self.step_label.bind(
+            texture_size=lambda inst, val: setattr(inst, "height", val[1])
+        )
         scroll.add_widget(self.step_label)
         self.add_widget(scroll)
 
-        row4 = BoxLayout(size_hint_y=None, height=44, spacing=4)
-        self.loop_input = TextInput(text="1", multiline=False, size_hint_x=1)
-        self.default_interval_input = TextInput(text="0.2", multiline=False, size_hint_x=1)
-        row4.add_widget(Label(text="循环(0无限):"))
+        # 底部控制
+        row4 = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+        self.loop_input = mk_input("1", size_hint_x=1)
+        self.default_interval_input = mk_input("0.2", size_hint_x=1)
+        row4.add_widget(mk_label("循环(0无限):", dp(86)))
         row4.add_widget(self.loop_input)
-        row4.add_widget(Label(text="默认间隔:"))
+        row4.add_widget(mk_label("默认间隔:", dp(66)))
         row4.add_widget(self.default_interval_input)
-        row4.add_widget(Button(text="开始", on_release=self.start_run))
-        row4.add_widget(Button(text="停止", on_release=self.stop_run))
-        row4.add_widget(Button(text="清空", on_release=self.clear_steps))
+        row4.add_widget(mk_button("开始", self.start_run, width=dp(56)))
+        row4.add_widget(mk_button("停止", self.stop_run, width=dp(56)))
+        row4.add_widget(mk_button("清空", self.clear_steps, width=dp(56)))
         self.add_widget(row4)
 
-        self.status = Label(text="就绪", size_hint_y=None, height=30)
+        self.status = Label(text="就绪", size_hint_y=None, height=dp(28), font_size=sp(13))
         self.add_widget(self.status)
 
     def refresh_steps(self):
@@ -428,7 +498,7 @@ class MainUI(BoxLayout):
                 "timeout": 5.0,
                 "offset": [
                     int(float(self.dx_input.text or 0)),
-                    int(float(self.dy_input.text or 0))
+                    int(float(self.dy_input.text or 0)),
                 ],
                 "optional": True,
             }
@@ -447,10 +517,7 @@ class MainUI(BoxLayout):
         try:
             step = {
                 "type": "coord",
-                "pos": [
-                    int(float(self.x_input.text)),
-                    int(float(self.y_input.text))
-                ],
+                "pos": [int(float(self.x_input.text)), int(float(self.y_input.text))],
             }
             self.steps.append(step)
             self.refresh_steps()
@@ -489,7 +556,7 @@ class MainUI(BoxLayout):
             loops,
             default_interval,
             self.stop_event,
-            self.set_status
+            self.set_status,
         )
         self.worker.start()
 

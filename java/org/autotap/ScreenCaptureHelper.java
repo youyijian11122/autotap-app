@@ -53,6 +53,14 @@ public class ScreenCaptureHelper {
             return;
         }
         Activity activity = org.kivy.android.PythonActivity.mActivity;
+
+        try {
+            ScreenCaptureService.start(activity);
+            Thread.sleep(150);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+
         MediaProjectionManager manager =
                 (MediaProjectionManager) activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
 
@@ -78,10 +86,6 @@ public class ScreenCaptureHelper {
         );
     }
 
-    /**
-     * 抓一帧并降采样成 targetW 宽的灰度字节写入 path。
-     * 写入的是原始字节，不是 PNG。
-     */
     public static boolean captureGray(String path, int targetW) {
         if (reader == null || width <= 0 || height <= 0) return false;
 
