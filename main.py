@@ -44,11 +44,9 @@ from kivy.uix.textinput import TextInput
 from kivy.uix.spinner import Spinner
 from kivy.uix.filechooser import FileChooserListView
 
-# ---------- 常量 ----------
 GRID_W = 240
 DEFAULT_THRESHOLD = 0.78
 
-# ---------- 安卓桥 ----------
 IS_ANDROID = False
 try:
     from jnius import autoclass
@@ -59,6 +57,7 @@ except Exception:
 
 class AndroidBridge:
     _activity_bound = False
+    _pick_callback = None
 
     @staticmethod
     def click(x, y):
@@ -86,6 +85,8 @@ class AndroidBridge:
                     print("截屏授权结果:", result_code)
                 except Exception as e:
                     print("截屏授权回调失败:", e)
+            elif request_code == 1002:
+                AndroidBridge._handle_picked_image(result_code, data)
 
         activity.bind(on_activity_result=on_result)
         AndroidBridge._activity_bound = True
@@ -127,6 +128,103 @@ class AndroidBridge:
         except Exception:
             return 1080
 
+    @staticmethod
+    def open_all_files_settings():
+        if not IS_ANDROID:
+            print("[desktop] open_all_files_settings")
+            return False
+        try:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+            Settings = autoclass("android.provider.Settings")
+            Uri = autoclass("android.net.Uri")
+            activity = PythonActivity.mActivity
+
+            intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+            intent.setData(Uri.parse("package:" + activity.getPackageName()))
+            activity.startActivity(intent)
+            return True
+        except Exception as e:
+            print("打开所有文件权限设置失败:", e)
+            try:
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                Intent = autoclass("android.content.Intent")
+                Settings = autoclass("android.provider.Settings")
+                intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                PythonActivity.mActivity.startActivity(intent)
+                return True
+            except Exception as e2:
+                print("打开所有文件设置页也失败:", e2)
+                return False
+
+    @staticmethod
+    def pick_image_async(callback):
+        """调系统原生相册/文件选择器选一张图片，自动复制进 App 私有模板库"""
+        AndroidBridge._pick_callback = callback
+        if not IS_ANDROID:
+            print("[desktop] pick_image_async")
+            return False
+        try:
+            AndroidBridge._ensure_activity_bind()
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Intent = autoclass("android.content.Intent")
+            activity = PythonActivity.mActivity
+
+            intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.setType("image/*")
+            try:
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            except Exception:
+                pass
+            activity.startActivityForResult(intent, 1002)
+            return True
+        except Exception as e:
+            print("pick_image_async 失败:", e)
+            return False
+
+    @staticmethod
+    def _handle_picked_image(result_code, data):
+        cb = AndroidBridge._pick_callback
+        AndroidBridge._pick_callback = None
+
+        if result_code != -1 or data is None:
+            print("取消选图或无数据，result_code=", result_code)
+            if cb:
+                Clock.schedule_once(lambda dt: cb(None), 0)
+            return
+
+        try:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            activity = PythonActivity.mActivity
+            uri = data.getData()
+            resolver = activity.getContentResolver()
+            pfd = resolver.openFileDescriptor(uri, "r")
+            if pfd is None:
+                raise RuntimeError("openFileDescriptor 返回空")
+            fd = pfd.detachFd()
+            if fd < 0:
+                raise RuntimeError("detachFd 失败")
+
+            lib = get_template_dir()
+            seg = str(uri.getLastPathSegment() or "")
+            ext = os.path.splitext(seg)[1].lower()
+            if ext not in (".png", ".jpg", ".jpeg", ".bmp", ".webp"):
+                ext = ".png"
+
+            dst = os.path.join(lib, f"picked_{int(time.time())}{ext}")
+            with os.fdopen(fd, "rb") as src:
+                with open(dst, "wb") as out:
+                    shutil.copyfileobj(src, out)
+
+            print("已复制图片进 App 模板库:", dst, "size=", os.path.getsize(dst))
+            if cb:
+                Clock.schedule_once(lambda dt: cb(dst), 0)
+        except Exception as e:
+            print("复制图片失败:", e)
+            if cb:
+                Clock.schedule_once(lambda dt: cb(None), 0)
+
 
 def get_template_dir():
     app = App.get_running_app()
@@ -136,40 +234,57 @@ def get_template_dir():
     return d
 
 
-# ---------- 模板选择弹窗 ----------
+def default_template_path():
+    return os.path.join(get_template_dir(), "target.png")
+
+
+# ---------- 模板库弹窗（只列 App 内已有模板 + 顶部按钮系统选图导入） ----------
 class TemplatePickerPopup(Popup):
     def __init__(self, on_pick, **kwargs):
-        super().__init__(title="选择模板图片", size_hint=(0.95, 0.9), **kwargs)
+        super().__init__(title="模板库 / 导入图片", size_hint=(0.95, 0.92), **kwargs)
         self.on_pick = on_pick
-        root = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
+        root = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(4))
+
+        # 顶部大按钮：系统选图并复制进 App
+        root.add_widget(Button(
+            text="从手机相册/文件选图并复制进 App",
+            size_hint_y=None,
+            height=dp(44),
+            font_size=sp(13),
+            on_release=self.import_from_phone
+        ))
+
+        self.hint = Label(
+            text=f"App 内模板库：{get_template_dir()}",
+            size_hint_y=None,
+            height=dp(26),
+            font_size=sp(11),
+        )
+        root.add_widget(self.hint)
 
         self.chooser = FileChooserListView(
-            path=self._default_start_path(),
-            filters=["*.png", "*.jpg", "*.jpeg", "*.bmp"],
+            path=get_template_dir(),
+            filters=["*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp"],
         )
         root.add_widget(self.chooser)
 
         btns = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
         btns.add_widget(Button(text="使用此图", on_release=self.use_selected))
-        btns.add_widget(Button(text="模板库", on_release=self.open_template_lib))
         btns.add_widget(Button(text="删除模板", on_release=self.delete_selected))
         btns.add_widget(Button(text="取消", on_release=lambda *a: self.dismiss()))
         root.add_widget(btns)
         self.content = root
 
-    def _default_start_path(self):
-        for p in (
-            "/sdcard/Download",
-            "/storage/emulated/0/Download",
-            "/sdcard/Pictures",
-            get_template_dir(),
-        ):
-            if os.path.isdir(p):
-                return p
-        return get_template_dir()
+    def import_from_phone(self, *a):
+        self.hint.text = "正在打开系统选择器..."
+        AndroidBridge.pick_image_async(self._on_system_picked)
 
-    def open_template_lib(self, *a):
-        self.chooser.path = get_template_dir()
+    def _on_system_picked(self, path):
+        if not path:
+            self.hint.text = "未选择图片或复制失败"
+            return
+        self.on_pick(path)
+        self.dismiss()
 
     def use_selected(self, *a):
         sel = self.chooser.selection
@@ -178,15 +293,8 @@ class TemplatePickerPopup(Popup):
         src = sel[0]
         if not os.path.isfile(src):
             return
-        try:
-            lib = get_template_dir()
-            dst = os.path.join(lib, os.path.basename(src))
-            if os.path.abspath(src) != os.path.abspath(dst):
-                shutil.copyfile(src, dst)
-            self.on_pick(dst)
-            self.dismiss()
-        except Exception as e:
-            print("导入模板失败:", e)
+        self.on_pick(src)
+        self.dismiss()
 
     def delete_selected(self, *a):
         sel = self.chooser.selection
@@ -202,7 +310,7 @@ class TemplatePickerPopup(Popup):
                 print("删除失败:", e)
 
 
-# ---------- 模板读取 ----------
+# ---------- 模板读取与匹配 ----------
 def load_template_gray(path, ratio):
     if not path or not os.path.exists(path):
         raise FileNotFoundError(f"模板不存在：{path}")
@@ -238,7 +346,6 @@ def load_template_gray(path, ratio):
     return bytes(out), gtw, gth
 
 
-# ---------- 模板匹配 ----------
 def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
     if tw > sw or th > sh or tw <= 0 or th <= 0:
         return None
@@ -303,7 +410,6 @@ def match_template(screen_bytes, sw, sh, tpl_bytes, tw, th, threshold):
     return best_x + tw / 2.0, best_y + th / 2.0, score
 
 
-# ---------- 流程线程 ----------
 class Worker(threading.Thread):
     def __init__(self, steps, loops, default_interval, stop_event, status_cb):
         super().__init__(daemon=True)
@@ -370,7 +476,6 @@ class Worker(threading.Thread):
                         if not sub_ok and not self.stop_event.is_set():
                             return False
                 else:
-                    # 没识图：不执行子流程
                     self.emit(f"{prefix} 未找到图，跳过子流程")
                     if not step.get("optional", True):
                         return False
@@ -450,7 +555,6 @@ class Worker(threading.Thread):
         return False, False
 
 
-# ---------- 界面小工具 ----------
 def mk_label(text, width=dp(44)):
     return Label(
         text=text,
@@ -473,7 +577,7 @@ def mk_input(text, size_hint_x=1):
 
 
 def mk_button(text, on_release=None, width=None):
-    kw = {"text": text, "on_release": on_release, "font_size": sp(13)}
+    kw = {"text": text, "on_release": on_release, "font_size": sp(12)}
     if width is not None:
         kw["size_hint_x"] = None
         kw["width"] = width
@@ -494,7 +598,6 @@ def step_brief(step):
     return str(t)
 
 
-# ---------- 主界面 ----------
 class MainUI(BoxLayout):
     def __init__(self, **kwargs):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(5), **kwargs)
@@ -504,12 +607,13 @@ class MainUI(BoxLayout):
         self.stop_event = threading.Event()
         self.worker = None
 
-        # 行0：授权截屏
+        # 行0：权限
         row0 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        row0.add_widget(mk_button("授权截屏", lambda *a: AndroidBridge.request_capture(), width=dp(86)))
+        row0.add_widget(mk_button("授权截屏", lambda *a: AndroidBridge.request_capture(), width=dp(76)))
+        row0.add_widget(mk_button("导入图片", self.import_image_direct, width=dp(76)))
         row0.add_widget(Label(
-            text="并到系统设置→无障碍 开启本应用服务",
-            font_size=sp(12),
+            text="无障碍服务也要打开",
+            font_size=sp(11),
             halign="left",
             valign="middle",
         ))
@@ -517,12 +621,12 @@ class MainUI(BoxLayout):
 
         # 行1：模板 + 选图 + 阈值
         row1 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        self.tpl_input = mk_input("/sdcard/Download/target.png", size_hint_x=2)
+        self.tpl_input = mk_input(default_template_path(), size_hint_x=2)
         self.threshold_input = mk_input("0.78", size_hint_x=1)
-        row1.add_widget(mk_label("模板:", dp(38)))
+        row1.add_widget(mk_label("模板:", dp(36)))
         row1.add_widget(self.tpl_input)
-        row1.add_widget(mk_button("选图", self.open_picker, width=dp(50)))
-        row1.add_widget(mk_label("阈值:", dp(38)))
+        row1.add_widget(mk_button("模板库", self.open_picker, width=dp(56)))
+        row1.add_widget(mk_label("阈值:", dp(36)))
         row1.add_widget(self.threshold_input)
         self.add_widget(row1)
 
@@ -531,16 +635,16 @@ class MainUI(BoxLayout):
         self.dx_input = mk_input("0", size_hint_x=1)
         self.dy_input = mk_input("0", size_hint_x=1)
         self.interval_input = mk_input("", size_hint_x=1)
-        row2.add_widget(mk_label("dx:", dp(28)))
+        row2.add_widget(mk_label("dx:", dp(26)))
         row2.add_widget(self.dx_input)
-        row2.add_widget(mk_label("dy:", dp(28)))
+        row2.add_widget(mk_label("dy:", dp(26)))
         row2.add_widget(self.dy_input)
-        row2.add_widget(mk_label("步隔:", dp(38)))
+        row2.add_widget(mk_label("步隔:", dp(36)))
         row2.add_widget(self.interval_input)
-        row2.add_widget(mk_button("加找图点击", self.add_image_step, width=dp(92)))
+        row2.add_widget(mk_button("加找图点击", self.add_image_step, width=dp(90)))
         self.add_widget(row2)
 
-        # 行3：坐标点击 + 等待
+        # 行3：坐标 + 等待
         row3 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
         self.x_input = mk_input("400", size_hint_x=1)
         self.y_input = mk_input("300", size_hint_x=1)
@@ -548,22 +652,21 @@ class MainUI(BoxLayout):
         row3.add_widget(self.x_input)
         row3.add_widget(mk_label("Y:", dp(22)))
         row3.add_widget(self.y_input)
-        row3.add_widget(mk_button("加坐标点击", self.add_coord_step, width=dp(86)))
-        row3.add_widget(mk_button("加等待1秒", self.add_wait_step, width=dp(80)))
+        row3.add_widget(mk_button("加坐标点击", self.add_coord_step, width=dp(84)))
+        row3.add_widget(mk_button("加等待1秒", self.add_wait_step, width=dp(78)))
         self.add_widget(row3)
 
-        # 行3.5：子流程管理
+        # 子流程导航
         row_nav = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        self.flow_label = Label(text="当前: 主流程", size_hint_x=None, width=dp(110), font_size=sp(12))
-        self.step_spinner = Spinner(text="选中步骤", values=[], font_size=sp(12))
+        self.flow_label = Label(text="当前: 主流程", size_hint_x=None, width=dp(100), font_size=sp(11))
+        self.step_spinner = Spinner(text="选中步骤", values=[], font_size=sp(11))
         row_nav.add_widget(self.flow_label)
         row_nav.add_widget(self.step_spinner)
-        row_nav.add_widget(mk_button("进子流程", self.enter_subflow, width=dp(72)))
-        row_nav.add_widget(mk_button("返回主", self.back_to_main, width=dp(56)))
-        row_nav.add_widget(mk_button("删选中", self.delete_selected_step, width=dp(56)))
+        row_nav.add_widget(mk_button("进子流程", self.enter_subflow, width=dp(66)))
+        row_nav.add_widget(mk_button("返回主", self.back_to_main, width=dp(52)))
+        row_nav.add_widget(mk_button("删选中", self.delete_selected_step, width=dp(52)))
         self.add_widget(row_nav)
 
-        # 步骤列表显示
         scroll = ScrollView(size_hint=(1, 1))
         self.step_label = Label(
             text="暂无步骤",
@@ -583,33 +686,44 @@ class MainUI(BoxLayout):
         row4 = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
         self.loop_input = mk_input("1", size_hint_x=1)
         self.default_interval_input = mk_input("0.2", size_hint_x=1)
-        row4.add_widget(mk_label("循环(0无限):", dp(82)))
+        row4.add_widget(mk_label("循环(0无限):", dp(80)))
         row4.add_widget(self.loop_input)
-        row4.add_widget(mk_label("默认间隔:", dp(62)))
+        row4.add_widget(mk_label("默认间隔:", dp(60)))
         row4.add_widget(self.default_interval_input)
-        row4.add_widget(mk_button("开始", self.start_run, width=dp(52)))
-        row4.add_widget(mk_button("停止", self.stop_run, width=dp(52)))
-        row4.add_widget(mk_button("清空", self.clear_steps, width=dp(52)))
+        row4.add_widget(mk_button("开始", self.start_run, width=dp(50)))
+        row4.add_widget(mk_button("停止", self.stop_run, width=dp(50)))
+        row4.add_widget(mk_button("清空", self.clear_steps, width=dp(50)))
         self.add_widget(row4)
 
-        self.status = Label(text="就绪", size_hint_y=None, height=dp(26), font_size=sp(12))
+        self.status = Label(
+            text="就绪：点“导入图片”选图复制进App",
+            size_hint_y=None,
+            height=dp(26),
+            font_size=sp(11),
+        )
         self.add_widget(self.status)
 
         self.refresh_steps()
 
-    # ---------- 流程栈 ----------
     def current_list(self):
         return self.flow_stack[-1][1]
 
     def current_name(self):
         return self.flow_stack[-1][0]
 
+    def import_image_direct(self, *a):
+        self.set_status("正在打开系统相册/文件选择器...")
+        AndroidBridge.pick_image_async(self.on_template_picked)
+
     def open_picker(self, *a):
         TemplatePickerPopup(self.on_template_picked).open()
 
     def on_template_picked(self, path):
+        if not path:
+            self.set_status("未导入图片")
+            return
         self.tpl_input.text = path
-        self.set_status(f"已选模板：{os.path.basename(path)}")
+        self.set_status(f"已复制进App：{os.path.basename(path)}")
 
     def build_tree_text(self, steps, indent=0):
         lines = []
@@ -674,15 +788,20 @@ class MainUI(BoxLayout):
         self.refresh_steps()
         self.set_status("已删除")
 
-    # ---------- 添加步骤（加在当前层） ----------
     def add_image_step(self, *a):
         try:
+            path = self.tpl_input.text.strip()
+            if not path:
+                raise ValueError("模板路径不能为空，请先点“导入图片”")
+            if not os.path.exists(path):
+                raise ValueError("模板文件不存在，请先点“导入图片”复制进App")
+
             interval_text = self.interval_input.text.strip()
             interval = float(interval_text) if interval_text else None
 
             step = {
                 "type": "image",
-                "template": self.tpl_input.text.strip(),
+                "template": path,
                 "threshold": float(self.threshold_input.text or DEFAULT_THRESHOLD),
                 "timeout": 5.0,
                 "offset": [
@@ -694,8 +813,6 @@ class MainUI(BoxLayout):
             }
             if interval is not None:
                 step["interval"] = interval
-            if not step["template"]:
-                raise ValueError("模板路径不能为空")
             self.current_list().append(step)
             self.refresh_steps()
         except Exception as e:
