@@ -1,38 +1,24 @@
-[app]
-
-title = 图片点击助手
-package.name = autotap
-package.domain = org.autotap
-
-source.dir = .
-source.include_exts = py,png,jpg,jpeg,kv,xml,java
-
-version = 0.1
-
-requirements = python3,kivy,numpy==2.3.5,opencv,pyjnius,android
-
-orientation = portrait
-fullscreen = 0
-
-android.api = 33
-android.minapi = 24
-android.ndk = 25b
-android.ndk_api = 21
-android.archs = arm64-v8a
-
-android.accept_sdk_license = True
-android.build_tools_version = 34.0.0
-
-android.permissions = READ_EXTERNAL_STORAGE,FOREGROUND_SERVICE
-
-android.add_src = java
-android.add_resources = res/xml/accessibility_service_config.xml:xml
-
-android.logcat_filters = *:S python:D
-
-# 放在 [app] 段内，不是末尾
-p4a.branch = develop
-
-[buildozer]
-log_level = 2
-warn_on_root = 1
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    图片点击助手 - 无障碍服务配置
+    说明：
+    1. 用于允许本应用通过无障碍服务执行屏幕点击手势
+    2. canPerformGestures 必须为 true，否则 dispatchGesture 无法点击
+    3. 第 1 行第 1 列必须直接是 <?xml，前面不能有任何空行、空格或 BOM
+    4. 本文件会被复制到 Android 工程的 src/main/res/xml/ 目录下
+    5. 不要在这里写 @string/xxx，除非工程里确实定义了对应字符串资源
+    6. notificationTimeout 控制无障碍事件通知间隔（毫秒）
+    7. accessibilityEventTypes 使用 typeAllMask 接收全部类型事件
+    8. accessibilityFeedbackType 使用 feedbackGeneric
+    9. accessibilityFlags 使用 flagDefault
+    10. canRetrieveWindowContent 保持 false，避免申请不必要权限
+    11. 下方结束标签后不要追加非法文本
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeAllMask"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="false"
+    android:notificationTimeout="100" />
+<!-- End of accessibility_service_config.xml -->

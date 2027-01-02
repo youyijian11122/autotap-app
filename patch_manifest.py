@@ -1,6 +1,20 @@
 import glob
 import os
-import shutil
+
+
+def clean_xml_text(path):
+    raw = open(path, "rb").read()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    text = raw.decode("utf-8", errors="ignore")
+    text = text.lstrip("\ufeff \t\r\n")
+    idx_xml = text.find("<?xml")
+    idx_tag = text.find("<accessibility-service")
+    if idx_xml != -1:
+        text = text[idx_xml:]
+    elif idx_tag != -1:
+        text = text[idx_tag:]
+    return text.rstrip() + "\n"
 
 
 def patch_manifest_file(path):
@@ -46,7 +60,7 @@ def patch_manifest_file(path):
 
     if changed:
         txt = txt[:idx] + insert + "\n" + txt[idx:]
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(txt)
         print("patched:", path)
     else:
@@ -58,13 +72,16 @@ def main():
     if not os.path.exists(xml_src):
         raise FileNotFoundError(xml_src)
 
+    clean_xml = clean_xml_text(xml_src)
+
     dist_main_dirs = glob.glob(".buildozer/**/dists/*/src/main", recursive=True)
     for main_dir in dist_main_dirs:
         res_xml_dir = os.path.join(main_dir, "res", "xml")
         os.makedirs(res_xml_dir, exist_ok=True)
         dst = os.path.join(res_xml_dir, "accessibility_service_config.xml")
-        shutil.copyfile(xml_src, dst)
-        print("copied xml ->", dst)
+        with open(dst, "w", encoding="utf-8", newline="\n") as f:
+            f.write(clean_xml)
+        print("copied clean xml ->", dst, "size:", os.path.getsize(dst))
 
     manifest_files = set(
         glob.glob(".buildozer/**/AndroidManifest.tmpl.xml", recursive=True)
